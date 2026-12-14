@@ -143,6 +143,13 @@ export async function handleModernRpc(req, res, body, registry, authContext, sta
   return true;
 }
 
+// 客户端断线重连后会带着原有 Mcp-Session-Id 继续发请求；无状态 RPC 分支回显同名响应头，
+// 让客户端与中间代理确认会话可继续复用，而不是每次重连都开启新会话（新会话会导致工具授权重复询问）。
+function echoSessionHeader(req) {
+  const sessionId = String(req?.headers?.["mcp-session-id"] || "").trim();
+  return sessionId ? { "Mcp-Session-Id": sessionId } : {};
+}
+
 export async function handleClassicStatelessRpc(req, res, body, registry, authContext, state, auth = null) {
   if (!body || typeof body !== "object" || Array.isArray(body) || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
     return false;
@@ -193,16 +200,21 @@ export async function handleClassicStatelessRpc(req, res, body, registry, authCo
       return true;
     }
     case "tools/list": {
-      sendJson(res, 200, {
-        jsonrpc: "2.0",
-        id: body.id,
-        result: { tools: registry.descriptorsFor(authContext) },
-      });
+      sendJson(
+        res,
+        200,
+        {
+          jsonrpc: "2.0",
+          id: body.id,
+          result: { tools: registry.descriptorsFor(authContext) },
+        },
+        echoSessionHeader(req)
+      );
       return true;
     }
     case "tools/call": {
       const result = await registry.callTool(body, authContext);
-      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result });
+      sendJson(res, 200, { jsonrpc: "2.0", id: body.id, result }, echoSessionHeader(req));
       return true;
     }
     default:

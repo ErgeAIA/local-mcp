@@ -580,6 +580,12 @@ const httpServer = createServer((req, res) => {
   });
 });
 
+// MCP TypeScript SDK 针对 Streamable HTTP 长连接的建议：放宽空闲 keep-alive 超时，避免 Node 默认 5s 在隧道
+// (cloudflared/localhost.run 等) 空闲阶段主动关闭连接，导致客户端反复重连并重新 initialize（每次新会话都会
+// 丢失工具「始终允许」记忆而重复弹授权）。headersTimeout 必须大于 keepAliveTimeout（Node 要求）。
+httpServer.keepAliveTimeout = 120000;
+httpServer.headersTimeout = 125000;
+
 httpServer.on("upgrade", (req, socket, head) => {
   let url;
   try {
