@@ -1,0 +1,43 @@
+{
+  "rev": "20261209v4",
+  "updatedAt": "2026-12-09T10:36:03.882Z",
+  "totalBytes": 4611346,
+  "files": {
+    "connect-zh.webp": {
+      "bytes": 414128,
+      "sha256": "822c94c34ee78d58"
+    },
+    "connect-en.webp": {
+      "bytes": 387972,
+      "sha256": "21570f4687123b30"
+    },
+    "connect-ja.webp": {
+      "bytes": 397988,
+      "sha256": "671a4862a670e5bb"
+    },
+    "domain-zh.webp": {
+      "bytes": 491456,
+      "sha256": "0ec983b4542fceb2"
+    },
+    "domain-en.webp": {
+      "bytes": 449002,
+      "sha256": "526f883631ccbbcf"
+    },
+    "domain-ja.webp": {
+      "bytes": 475718,
+      "sha256": "c63f91b9a7275cae"
+    },
+    "context-zh.webp": {
+      "bytes": 682488,
+      "sha256": "087fb0f653fb994a"
+    },
+    "context-en.webp": {
+      "bytes": 639614,
+      "sha256": "e8246609bc900da0"
+    },
+    "context-ja.webp": {
+      "bytes": 672980,
+      "sha256": "c82d40fa31f2de50"
+    }
+  }
+}
