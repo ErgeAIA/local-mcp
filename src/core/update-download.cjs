@@ -590,19 +590,26 @@ function removeFileSafe(filePath) {
  *   - retryable failures (5xx, 408/429, network resets, stalls, truncation): switch to an
  *     untried source immediately; once every usable source had a turn, sleep with
  *     exponential backoff + jitter and start another round.
- *   - fatal local failures (DISK_WRITE_FAILED, CHECKSUM_UNAVAILABLE, verify failure):
- *     stop all network I/O and report without switching sources.
+ *   - fatal local failures (DISK_WRITE_FAILED, CHECKSUM_UNAVAILABLE, VERIFY_FAILED): stop
+ *     network I/O and report without switching sources. CHECKSUM_MISMATCH is not fatal (it
+ *     excludes the source, switches, or retries from byte 0 after mixed-source resume); an
+ *     exception thrown by a caller-supplied `verifyFile` is treated as a retryable verify
+ *     failure (switchSource + retry), not as fatal.
  * The total duration cap (default 30 min) bounds every wait, probe and in-flight attempt.
  *
  * Error codes surfaced in `downloadError.code` / `downloadError.sources[].code`:
  *   TOTAL_DURATION_EXCEEDED  overall cap hit (per-source prior reasons are preserved)
  *   CHECKSUM_MISMATCH        all/remaining sources served bytes that failed SHA-256
- *   CHECKSUM_UNAVAILABLE     no expected SHA-256 available; package is rejected unverified
- *   DISK_WRITE_FAILED        local write/open failed (ENOSPC, EACCES, EISDIR, ...); not retried
- *   UNTRUSTED_REDIRECT       redirect left the trusted-domain whitelist; body not consumed
+ *   CHECKSUM_UNAVAILABLE     no expected SHA-256 available; package is rejected unverified (fatal)
+ *   VERIFY_FAILED            verifyFile returned an invalid result (fatal)
+ *   DISK_WRITE_FAILED        local mkdir/write failed (ENOSPC, EACCES, EISDIR, ...); fatal, not retried
+ *   FINALIZE_FAILED          local rename of the verified package failed; message carries only basename + reason
+ *   UNTRUSTED_REDIRECT       redirect left the trusted-domain whitelist; body not consumed, no files kept
  *   SOURCE_CHANGED           segmented source changed its total length; partial data cleared
  *   RANGE_UNSUPPORTED        server ignored Range; falls back to single connection
- *   HTTP_<status>            non-2xx response (retryable only for 408/429/5xx)
+ *   HTTP_<status>            non-2xx response; retryable only for 408/429/5xx
+ *   HTTP_416                 handled separately: offset == total counts as complete, otherwise
+ *                            partial data is cleared and the request is retried (retryable)
  *   STALL_TIMEOUT / TRUNCATED_RESPONSE / network errno codes: retryable
  *   CANCELLED                user aborted; `.part` and segment files are kept for resume
  */
@@ -647,7 +654,27 @@ async function downloadUpdatePackage(options = {}) {
 
   if (!destPath) throw new Error("downloadUpdatePackage requires destPath");
   if (typeof fetchImpl !== "function") throw new Error("downloadUpdatePackage requires fetch");
-  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  try {
+    fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  } catch (err) {
+    // Local directory creation failures (EACCES, ENOSPC, ENOTDIR, ...) must not leak raw fs
+    // messages with absolute paths, and must be classified like every other disk failure.
+    const failure = classifyDownloadFailure(err);
+    const isDisk = failure.code === "DISK_WRITE_FAILED";
+    throw createDownloadError({
+      code: isDisk ? "DISK_WRITE_FAILED" : failure.code || "DISK_WRITE_FAILED",
+      message: isDisk ? failure.message : describeDiskWriteError(err),
+      url: String(rawUrl || ""),
+      source: String(rawUrl || ""),
+      httpStatus: 0,
+      attempt: 0,
+      action: "retry",
+      actions: ["retry", "open_browser", "copy_checksum"],
+      retryable: false,
+      sources: [],
+      lastSwitchReason: "",
+    });
+  }
 
   const normalizedExpectedSha = /^[0-9a-f]{64}$/i.test(String(expectedSha256 || "").trim())
     ? String(expectedSha256).trim().toLowerCase()
@@ -768,17 +795,19 @@ async function downloadUpdatePackage(options = {}) {
         httpStatus: item.httpStatus,
         attempts: item.attempts,
         message: item.message,
+        timedOut: Boolean(item.timedOut),
       });
     }
     return out;
   }
 
   function recordTried(url, failure) {
-    const prev = triedMap.get(url) || { url, attempts: 0, code: "", httpStatus: 0, message: "" };
+    const prev = triedMap.get(url) || { url, attempts: 0, code: "", httpStatus: 0, message: "", timedOut: false };
     prev.attempts += 1;
     prev.code = failure.code || "DOWNLOAD_FAILED";
     prev.httpStatus = Number(failure.httpStatus) || 0;
     prev.message = failure.message || prev.code;
+    prev.timedOut = Boolean(failure.timedOut);
     triedMap.set(url, prev);
     lastErrorInfo = { ...failure, url, originalError: failure.originalError || null };
   }
@@ -1112,9 +1141,17 @@ async function downloadUpdatePackage(options = {}) {
         } catch {}
         return;
       }
+      // When the overall deadline lands before the stall window, the stall timer is what
+      // fires first (it is scheduled earlier). Report the deadline reason in that case so the
+      // abort is never misclassified as a plain STALL_TIMEOUT.
+      const deadlineBound = remaining <= stallMs;
+      const stallReason = deadlineBound
+        ? deadlineError()
+        : createAttemptError("STALL_TIMEOUT", `下载超时（${Math.round(stallMs / 1000)}s 无响应）`);
       stallTimer = setTimeout(() => {
+        if (deadlineBound) onDeadline?.();
         try {
-          ctrl.abort(createAttemptError("STALL_TIMEOUT", `下载超时（${Math.round(stallMs / 1000)}s 无响应）`));
+          ctrl.abort(stallReason);
         } catch {}
       }, Math.min(stallMs, remaining));
       stallTimer.unref?.();
@@ -1669,13 +1706,20 @@ async function downloadUpdatePackage(options = {}) {
       if (signal) signal.removeEventListener("abort", onExternalAbort);
       persistSegmentedMeta(sourceUrl, total, segs);
       if (isCancelled()) throw cancelledError();
-      if (err && err.downloadCode === "RANGE_UNSUPPORTED") {
-        cleanupAllParts();
-        throw err;
-      }
       const reason = groupCtrl.signal.reason;
       const firstErr = err || reason;
-      if (firstErr && firstErr.downloadCode === "TOTAL_DURATION_EXCEEDED") throw firstErr;
+      const firstFailure = classifyDownloadFailure(firstErr);
+      const isDeadlineAbort = Boolean(firstErr && firstErr.downloadCode === "TOTAL_DURATION_EXCEEDED");
+      // Hard failures (untrusted redirect, source changed, disk write failure, ...) must not
+      // leave a meta file or partial segments behind; timeout/cancel keep them for resume.
+      if (
+        firstErr &&
+        (firstErr.downloadCode === "RANGE_UNSUPPORTED" ||
+          (!isDeadlineAbort && (firstFailure.fatal || !firstFailure.retryable)))
+      ) {
+        cleanupAllParts();
+      }
+      if (isDeadlineAbort) throw firstErr;
       throw firstErr;
     }
     if (signal) signal.removeEventListener("abort", onExternalAbort);
@@ -1879,11 +1923,23 @@ async function downloadUpdatePackage(options = {}) {
   }
 
   async function handleFailure(sourceUrl, failure) {
-    recordTried(sourceUrl, failure);
-    log?.("warn", `Update download failure on ${sourceUrl} [${failure.code}]: ${failure.message}`);
-    if (failure.timedOut || failure.code === "TOTAL_DURATION_EXCEEDED") {
+    const isDeadlineFailure = Boolean(failure.timedOut) || failure.code === "TOTAL_DURATION_EXCEEDED";
+    if (isDeadlineFailure) {
+      // Same preservation rule as the main loop deadline path: never overwrite a concrete
+      // per-source reason with the generic timeout reason.
+      const prev = triedMap.get(sourceUrl);
+      if (prev) {
+        prev.attempts += 1;
+        prev.timedOut = true;
+        triedMap.set(sourceUrl, prev);
+      } else {
+        recordTried(sourceUrl, { ...failure, code: "TOTAL_DURATION_EXCEEDED", timedOut: true });
+      }
+      log?.("warn", `Update download failure on ${sourceUrl} [TOTAL_DURATION_EXCEEDED]: ${failure.message}`);
       return { done: true, timedOut: true };
     }
+    recordTried(sourceUrl, failure);
+    log?.("warn", `Update download failure on ${sourceUrl} [${failure.code}]: ${failure.message}`);
     if (failure.fatal) {
       return { done: true, fatal: true };
     }
@@ -2030,12 +2086,17 @@ async function downloadUpdatePackage(options = {}) {
           recordTried(activeSource, {
             ...failure,
             code: "TOTAL_DURATION_EXCEEDED",
-            message: `${failure.message}（总时长上限 ${formatDurationLimitMs(maxDuration)} 已到）`,
+            timedOut: true,
+            message:
+              failure.code === "TOTAL_DURATION_EXCEEDED"
+                ? failure.message
+                : `${failure.message}（已到时）`,
           });
         } else {
           recordTried(activeSource, {
             ...failure,
-            message: `${failure.message}（总时长上限 ${formatDurationLimitMs(maxDuration)} 已到）`,
+            timedOut: true,
+            message: `${failure.message}（已到时）`,
           });
         }
         throw buildAggregateError({ timedOut: true });
@@ -2071,7 +2132,7 @@ async function downloadUpdatePackage(options = {}) {
       } catch (err) {
         throw createDownloadError({
           code: "FINALIZE_FAILED",
-          message: `保存更新包失败: ${err instanceof Error ? err.message : String(err)}`,
+          message: describeDiskWriteError(err),
           url: rawUrl || activeSource,
           source: activeSource,
           httpStatus: 0,

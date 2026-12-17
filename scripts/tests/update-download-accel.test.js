@@ -1091,7 +1091,7 @@ test("UI copy locales include download progress, retry and actionable error labe
     "copyChecksumBtn",
     "copiedChecksumToast",
     "downloadFailedTitle",
-    "checkFailedTitle",
+    "updateErrorTitle",
   ];
   for (const [code, copy] of Object.entries(UI_LOCALES)) {
     const about = copy.desktop?.about || {};
@@ -1099,6 +1099,7 @@ test("UI copy locales include download progress, retry and actionable error labe
       assert.ok(typeof about[key] === "string" && about[key].trim().length > 0, `${key} missing in locale ${code}`);
     }
     assert.ok(about.updateModeHotWithSize.includes("{size}"));
+    assert.equal(Object.hasOwn(about, "checkFailedTitle"), false, `obsolete checkFailedTitle key still present in locale ${code}`);
   }
 });
 
@@ -1298,6 +1299,7 @@ test("total duration deadline keeps a source's earlier HTTP status when the in-f
       assert.equal(err.sources[0].url, url);
       assert.equal(err.sources[0].code, "HTTP_503", "deadline abort must not replace the recorded HTTP status");
       assert.equal(err.sources[0].httpStatus, 503);
+      assert.equal(err.sources[0].timedOut, true, "deadline abort must flag the source record as timedOut");
       assert.match(err.message, /超时/);
       assert.match(err.message, /HTTP 503/);
       return true;
@@ -2031,13 +2033,15 @@ test("downloadError.url is cleared when untrusted so the UI falls back to the re
   assert.equal(sanitizeDownloadErrorUrl(alreadyEmpty, isTrusted), alreadyEmpty);
 });
 
-test("App.jsx scopes download error actions to downloadError and renders check failures as a plain row", async () => {
+test("App.jsx scopes download error actions to downloadError and renders other update errors as a plain row", async () => {
   const appSrc = await readFile(path.join(REPO_ROOT, "desktop", "renderer-src", "App.jsx"), "utf8");
   assert.match(appSrc, /const updateErrorInfo = state\.updateInfo\?\.downloadError \|\| null;/);
+  assert.match(appSrc, /const showUpdateErrorRow = Boolean\(updateErrorText\) && !updateErrorIsDownloadSummary;/);
+  assert.match(appSrc, /updateErrorText === `下载或预检失败: \$\{updateErrorInfoMessage\}`/, "generic row must hide only when it repeats the download error");
   const downloadIdx = appSrc.indexOf("data-update-download-error");
   const checkIdx = appSrc.indexOf("data-update-check-error");
   assert.ok(downloadIdx > 0, "download error panel marker missing");
-  assert.ok(checkIdx > downloadIdx, "check failure row must be separate and follow the download error panel");
+  assert.ok(checkIdx > downloadIdx, "generic update error row must be separate and follow the download error panel");
   const downloadStart = appSrc.lastIndexOf("!state.updateInfo?.downloading", downloadIdx);
   const checkStart = appSrc.lastIndexOf("!state.updateInfo?.downloading", checkIdx);
   const afterPanels = appSrc.indexOf('state.updateInfo?.state === "ready_to_restart"', checkIdx);
@@ -2046,7 +2050,7 @@ test("App.jsx scopes download error actions to downloadError and renders check f
   const checkSection = appSrc.slice(checkStart, afterPanels);
   assert.match(downloadSection, /updateErrorInfo &&/, "download panel must be gated on the real downloadError");
   assert.doesNotMatch(downloadSection, /updateErrorInfo\s*\|\|\s*state\.updateInfo\?\.error/, "plain update errors must not open the download panel");
-  assert.doesNotMatch(downloadSection, /checkFailedTitle/);
+  assert.doesNotMatch(downloadSection, /updateErrorTitle/);
   for (const key of ["downloadFailedTitle", "switchSourceRetryBtn", "browserDownloadBtn", "copyChecksumBtn"]) {
     assert.ok(downloadSection.includes(`dCopy.about.${key}`), `download panel must render ${key}`);
   }
@@ -2055,11 +2059,269 @@ test("App.jsx scopes download error actions to downloadError and renders check f
     /updateErrorInfo\?\.url\s*\|\|[\s\S]*?state\.updateInfo\?\.downloadUrl[\s\S]*?state\.updateInfo\?\.releaseUrl[\s\S]*?state\.updateInfo\?\.releasePage/,
     "browser download must fall back from downloadError.url to the release page"
   );
-  assert.match(checkSection, /!updateErrorInfo &&/);
-  assert.ok(checkSection.includes("dCopy.about.checkFailedTitle"));
+  assert.match(checkSection, /showUpdateErrorRow &&/);
+  assert.doesNotMatch(checkSection, /!updateErrorInfo/, "generic error row must stay visible even when a stale downloadError exists");
+  assert.ok(checkSection.includes("dCopy.about.updateErrorTitle"));
   assert.ok(checkSection.includes("state.updateInfo.error"));
   for (const key of ["downloadFailedTitle", "switchSourceRetryBtn", "browserDownloadBtn", "copyChecksumBtn"]) {
-    assert.equal(checkSection.includes(`dCopy.about.${key}`), false, `check failure row must not render ${key}`);
+    assert.equal(checkSection.includes(`dCopy.about.${key}`), false, `generic error row must not render ${key}`);
   }
   assert.match(appSrc, /raw > 0 && raw < 1\) return `\$\{Math\.max\(1, Math\.round\(raw \* 1000\)\)\}ms`/, "sub-second ETA should show milliseconds");
+});
+
+test("deadline timeout on a source without prior failures records one duration mention and flags timedOut", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(2048, 211);
+  const held = [];
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    held.push(res); // first GET never responds; the total-duration deadline aborts it
+  });
+  t.after(() => {
+    for (const res of held) {
+      try {
+        res.destroy();
+      } catch {}
+    }
+  });
+  const url = `${server.origin}/asset.msi`;
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir, {
+          rawUrl: url,
+          candidates: [url],
+          expectedSha256: sha256(payload),
+          expectedTotalBytes: payload.length,
+          concurrency: 1,
+          stallTimeoutMs: 5000,
+          maxDurationMs: 180,
+          retryBaseDelayMs: 10,
+          retryMaxDelayMs: 20,
+          retryJitterRatio: 0,
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, "TOTAL_DURATION_EXCEEDED");
+      assert.equal(err.sources.length, 1);
+      assert.equal(err.sources[0].code, "TOTAL_DURATION_EXCEEDED");
+      assert.equal(err.sources[0].timedOut, true);
+      const mentions = (err.sources[0].message.match(/总时长上限/g) || []).length;
+      assert.equal(mentions, 1, `duration limit must be mentioned once, got: ${err.sources[0].message}`);
+      assert.match(err.sources[0].message, /180ms/);
+      assert.match(err.message, /超时/);
+      return true;
+    }
+  );
+});
+
+test("destination directory creation failure is DISK_WRITE_FAILED without leaking absolute paths", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(1024, 223);
+  const sourceUrl = "https://github.com/ssesweb/local-mcp/releases/download/v9.9.9/LocalMCP-9.9.9-win-x64.msi";
+  const assetName = path.join("secret-user", "nested", "LocalMCP-9.9.9-win-x64.msi");
+  const destPath = path.join(dir, assetName);
+  const realMkdirSync = nodeFs.mkdirSync;
+  let fetchCalls = 0;
+  nodeFs.mkdirSync = function patchedMkdirSync(target, options) {
+    if (String(target) === path.dirname(destPath)) {
+      const err = new Error(`EACCES: permission denied, mkdir '${path.dirname(destPath)}'`);
+      err.code = "EACCES";
+      err.syscall = "mkdir";
+      err.path = path.dirname(destPath);
+      throw err;
+    }
+    return realMkdirSync.call(nodeFs, target, options);
+  };
+  t.after(() => {
+    nodeFs.mkdirSync = realMkdirSync;
+  });
+  try {
+    await assert.rejects(
+      () =>
+        downloadUpdatePackage(
+          moduleOptions(dir, {
+            assetName,
+            rawUrl: sourceUrl,
+            candidates: [sourceUrl],
+            expectedSha256: sha256(payload),
+            expectedTotalBytes: payload.length,
+            concurrency: 1,
+            fetchImpl: async () => {
+              fetchCalls += 1;
+              throw new Error("must not fetch after mkdir failure");
+            },
+          })
+        ),
+      (err) => {
+        assert.equal(err.code, "DISK_WRITE_FAILED");
+        assert.equal(err.retryable, false);
+        assert.equal(err.action, "retry");
+        assert.ok(err.actions.includes("retry"));
+        assert.ok(err.actions.includes("open_browser"));
+        assert.equal(err.actions.includes("switch_source"), false);
+        assert.match(err.message, /EACCES/);
+        assert.equal(err.message.includes(dir), false, "message must not leak the absolute directory");
+        assert.equal(err.message.includes("secret-user"), false);
+        assert.equal(/[A-Za-z]:\\/.test(err.message), false, "message must not contain a drive-letter path");
+        return true;
+      }
+    );
+  } finally {
+    nodeFs.mkdirSync = realMkdirSync;
+  }
+  assert.equal(fetchCalls, 0);
+
+  // Real filesystem probe: a regular file blocks creation of the destination directory.
+  const dir2 = await tempDir(t);
+  const blocker = path.join(dir2, "blocker");
+  await writeFile(blocker, "x");
+  const blockedDest = path.join(blocker, "nested", "LocalMCP-9.9.9-win-x64.msi");
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir2, {
+          destPath: blockedDest,
+          rawUrl: sourceUrl,
+          candidates: [sourceUrl],
+          expectedSha256: sha256(payload),
+          expectedTotalBytes: payload.length,
+          concurrency: 1,
+          fetchImpl: async () => {
+            throw new Error("must not fetch after mkdir failure");
+          },
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, "DISK_WRITE_FAILED");
+      assert.equal(err.retryable, false);
+      assert.equal(err.message.includes(dir2), false, "message must not leak the absolute directory");
+      assert.equal(err.message.includes("blocker"), false);
+      assert.equal(/[A-Za-z]:\\/.test(err.message), false, "message must not contain a drive-letter path");
+      return true;
+    }
+  );
+});
+
+test("FINALIZE_FAILED reports a disk error without leaking absolute paths", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(16 * 1024, 227);
+  const expectedSha = sha256(payload);
+  const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+  });
+  const url = `${server.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const realRenameSync = nodeFs.renameSync;
+  nodeFs.renameSync = function patchedRenameSync(from, to) {
+    if (from === `${destPath}.part` && to === destPath) {
+      const err = new Error(`EACCES: permission denied, rename '${from}' -> '${to}'`);
+      err.code = "EACCES";
+      err.syscall = "rename";
+      err.path = from;
+      err.dest = to;
+      throw err;
+    }
+    return realRenameSync.call(nodeFs, from, to);
+  };
+  t.after(() => {
+    nodeFs.renameSync = realRenameSync;
+  });
+  try {
+    await assert.rejects(
+      () =>
+        downloadUpdatePackage(
+          moduleOptions(dir, {
+            rawUrl: url,
+            candidates: [url],
+            expectedSha256: expectedSha,
+            expectedTotalBytes: payload.length,
+            concurrency: 1,
+          })
+        ),
+      (err) => {
+        assert.equal(err.code, "FINALIZE_FAILED");
+        assert.equal(err.retryable, true);
+        assert.equal(err.action, "retry");
+        assert.ok(err.actions.includes("retry"));
+        assert.ok(err.actions.includes("open_browser"));
+        assert.match(err.message, /EACCES/);
+        assert.equal(err.message.includes(dir), false, "message must not leak the absolute directory");
+        assert.equal(/[A-Za-z]:\\/.test(err.message), false, "message must not contain a drive-letter path");
+        assert.equal(err.message.includes("LocalMCP-9.9.9-win-x64.msi"), true, "file basename may be shown");
+        return true;
+      }
+    );
+  } finally {
+    nodeFs.renameSync = realRenameSync;
+  }
+});
+
+test("segmented redirect to an untrusted host is rejected and leaves zero files in the download directory", async (t) => {
+  const dir = await tempDir(t);
+  const total = 64 * 1024;
+  const payload = makePayload(total, 229);
+  const sourceUrl = "https://github.com/ssesweb/local-mcp/releases/download/v9.9.9/LocalMCP-9.9.9-win-x64.msi";
+  let gets = 0;
+  const fetchImpl = async (_url, init = {}) => {
+    if (init.method === "HEAD") {
+      return {
+        status: 200,
+        ok: true,
+        url: sourceUrl,
+        headers: new Headers({ "content-length": String(total), "accept-ranges": "bytes" }),
+        body: null,
+      };
+    }
+    gets += 1;
+    const m = /^bytes=(\d+)-(\d+)$/.exec(String(init.headers?.Range || ""));
+    const start = m ? Number(m[1]) : 0;
+    const end = m ? Number(m[2]) : total - 1;
+    const len = end - start + 1;
+    return {
+      status: 206,
+      ok: true,
+      url: "https://evil.example/redirected.msi",
+      headers: new Headers({
+        "content-range": `bytes ${start}-${end}/${total}`,
+        "content-length": String(len),
+      }),
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(payload.subarray(start, end + 1));
+          controller.close();
+        },
+      }),
+    };
+  };
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir, {
+          rawUrl: sourceUrl,
+          candidates: [sourceUrl],
+          expectedSha256: sha256(payload),
+          expectedTotalBytes: total,
+          rangeThresholdBytes: 16 * 1024,
+          concurrency: 2,
+          fetchImpl,
+          isTrustedUrl: (u) => u === sourceUrl,
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, "UNTRUSTED_REDIRECT");
+      assert.equal(err.sources.length, 1);
+      assert.equal(err.sources[0].code, "UNTRUSTED_REDIRECT");
+      return true;
+    }
+  );
+  assert.ok(gets >= 1, "segmented workers should have attempted range requests");
+  assert.deepEqual(await listDir(dir), [], "hard failure must not leave .part.meta.json or segment files behind");
 });

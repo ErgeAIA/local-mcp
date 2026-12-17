@@ -3946,6 +3946,14 @@ export default function App() {
     state.updateInfo?.expectedSha256 || state.updateInfo?.downloadError?.expectedSha256 || ""
   ).trim();
   const updateErrorInfo = state.updateInfo?.downloadError || null;
+  const updateErrorText = String(state.updateInfo?.error || "").trim();
+  const updateErrorInfoMessage = updateErrorInfo ? String(updateErrorInfo.message || "").trim() : "";
+  const updateErrorIsDownloadSummary =
+    Boolean(updateErrorText) &&
+    Boolean(updateErrorInfoMessage) &&
+    (updateErrorText === updateErrorInfoMessage ||
+      updateErrorText === `下载或预检失败: ${updateErrorInfoMessage}`);
+  const showUpdateErrorRow = Boolean(updateErrorText) && !updateErrorIsDownloadSummary;
 
   const guideRuleCount = guideText
     .split(/\r?\n/)
@@ -7546,12 +7554,11 @@ export default function App() {
                       {!state.updateInfo?.downloading &&
                         !state.updateInfo?.retrying &&
                         !state.updateInfo?.verifying &&
-                        !updateErrorInfo &&
-                        state.updateInfo?.error && (
+                        showUpdateErrorRow && (
                           <div className="py-3" data-update-check-error>
                             <div className="border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed">
                               <div className="mb-1 font-mono text-[13px] font-semibold text-destructive">
-                                {dCopy.about.checkFailedTitle}
+                                {dCopy.about.updateErrorTitle}
                               </div>
                               <div className="break-words text-muted-foreground">
                                 {state.updateInfo.error}
