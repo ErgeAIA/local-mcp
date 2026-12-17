@@ -4987,6 +4987,27 @@ async function doOpenDir(){
           const res = this.runtime.cancelUpdateDownload();
           return { ...res, snapshot: this.runtime.getSnapshot() };
         }
+        case "retryUpdateDownload": {
+          try {
+            const prep = await this.runtime.retryUpdateDownload({
+              forceFull: Boolean(payload?.forceFull),
+              rotateSource: payload?.rotateSource !== false,
+            });
+            return {
+              ok: Boolean(prep?.ok),
+              cancelled: Boolean(prep?.cancelled),
+              prep,
+              snapshot: this.runtime.getSnapshot(),
+            };
+          } catch (err) {
+            return {
+              ok: false,
+              error: err instanceof Error ? err.message : String(err),
+              downloadError: err?.downloadError || null,
+              snapshot: this.runtime.getSnapshot(),
+            };
+          }
+        }
         case "installUpdate": {
           const prep = await this.runtime.downloadAndPrepareUpdate({
             force: Boolean(payload?.force),

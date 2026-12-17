@@ -922,6 +922,23 @@ function buildUnifiedUpdateState({
     downloadProgress: Number(mergedRaw.downloadProgress) || 0,
     downloadedBytes: Number(mergedRaw.downloadedBytes) || 0,
     totalBytes: Number(mergedRaw.totalBytes) || 0,
+    downloadSpeedBytesPerSec: policyDisabled ? 0 : Number(mergedRaw.downloadSpeedBytesPerSec) || 0,
+    downloadEtaSeconds: policyDisabled ? 0 : Number(mergedRaw.downloadEtaSeconds) || 0,
+    downloadSource: policyDisabled ? "" : String(mergedRaw.downloadSource || ""),
+    downloadTriedSources:
+      !policyDisabled && Array.isArray(mergedRaw.downloadTriedSources)
+        ? mergedRaw.downloadTriedSources.map((item) => (item && typeof item === "object" ? { ...item } : item))
+        : [],
+    lastSourceSwitchReason: policyDisabled ? "" : String(mergedRaw.lastSourceSwitchReason || ""),
+    downloadAttempt: policyDisabled ? 0 : Number(mergedRaw.downloadAttempt) || 0,
+    downloadRetryAttempt: policyDisabled ? 0 : Number(mergedRaw.downloadRetryAttempt) || 0,
+    downloadMode: policyDisabled ? "" : String(mergedRaw.downloadMode || ""),
+    downloadError:
+      !policyDisabled && mergedRaw.downloadError && typeof mergedRaw.downloadError === "object"
+        ? { ...mergedRaw.downloadError }
+        : null,
+    expectedSha256: String(mergedRaw.expectedSha256 || ""),
+    mirrors: Array.isArray(mergedRaw.mirrors) ? mergedRaw.mirrors.slice() : [],
     activeTaskCount,
     notifyAgentOnUpdate: prefs.notifyAgentOnUpdate,
     lastNotifiedVersion: prefs.lastNotifiedVersion,

@@ -474,6 +474,34 @@ function formatUpdateBadgeMb(bytes) {
   return `${mb.toFixed(1)} MB`;
 }
 
+function formatUpdateSpeed(bytesPerSec) {
+  const num = Math.max(0, Number(bytesPerSec) || 0);
+  if (num <= 0) return "0 KB/s";
+  if (num < 1024 * 1024) return `${Math.max(1, Math.round(num / 1024))} KB/s`;
+  return `${(num / (1024 * 1024)).toFixed(1)} MB/s`;
+}
+
+function formatUpdateEta(seconds) {
+  const total = Math.max(0, Math.ceil(Number(seconds) || 0));
+  if (total <= 0) return "";
+  if (total < 60) return `${total}s`;
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  if (m < 60) return `${m}m ${String(s).padStart(2, "0")}s`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${String(m % 60).padStart(2, "0")}m`;
+}
+
+function formatUpdateSourceLabel(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw).host;
+  } catch {
+    return raw;
+  }
+}
+
 function formatFreedBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n <= 0) return "0 B";
@@ -2231,6 +2259,7 @@ export default function App() {
 
   const [restartingApp, setRestartingApp] = useState(false);
   const [cancellingDownload, setCancellingDownload] = useState(false);
+  const [retryingUpdateDownload, setRetryingUpdateDownload] = useState(false);
   const [cleaningCache, setCleaningCache] = useState(false);
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false);
   const [resetClearGuide, setResetClearGuide] = useState(false);
@@ -3911,6 +3940,10 @@ export default function App() {
   const localizedNotes = pickLocalizedNotes(state.updateInfo, langPref);
   const localizedUpdateSummary = pickLocalizedSummary(state.updateInfo, langPref);
   const localizedUpdateHighlights = pickLocalizedHighlights(state.updateInfo, langPref, "", 3);
+  const updateChecksumValue = String(
+    state.updateInfo?.expectedSha256 || state.updateInfo?.downloadError?.expectedSha256 || ""
+  ).trim();
+  const updateErrorInfo = state.updateInfo?.downloadError || null;
 
   const guideRuleCount = guideText
     .split(/\r?\n/)
@@ -7364,8 +7397,150 @@ export default function App() {
                               />
                             )}
                           </div>
+                          {!state.updateInfo.verifying && (
+                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[13px] text-muted-foreground">
+                              <span className="tabular-nums">
+                                {dCopy.about.downloadSpeedLabel.replace(
+                                  "{speed}",
+                                  formatUpdateSpeed(state.updateInfo.downloadSpeedBytesPerSec)
+                                )}
+                              </span>
+                              <span className="tabular-nums">
+                                {(() => {
+                                  const etaText = formatUpdateEta(state.updateInfo.downloadEtaSeconds);
+                                  return etaText
+                                    ? dCopy.about.downloadEtaLabel.replace("{eta}", etaText)
+                                    : dCopy.about.downloadEtaUnknown;
+                                })()}
+                              </span>
+                              {state.updateInfo.downloadSource && (
+                                <span className="max-w-[240px] truncate">
+                                  {dCopy.about.downloadSourceLabel.replace(
+                                    "{source}",
+                                    formatUpdateSourceLabel(state.updateInfo.downloadSource)
+                                  )}
+                                </span>
+                              )}
+                              {(Number(state.updateInfo.downloadRetryAttempt) > 0 ||
+                                Number(state.updateInfo.downloadAttempt) > 1) && (
+                                <span className="tabular-nums">
+                                  {dCopy.about.downloadAttemptLabel.replace(
+                                    "{n}",
+                                    String(
+                                      Number(state.updateInfo.downloadRetryAttempt) ||
+                                        Number(state.updateInfo.downloadAttempt) ||
+                                        0
+                                    )
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </div>
                       )}
+                      {!state.updateInfo?.downloading &&
+                        !state.updateInfo?.retrying &&
+                        !state.updateInfo?.verifying &&
+                        (updateErrorInfo || state.updateInfo?.error) && (
+                          <div className="flex flex-col gap-2 py-3">
+                            <div className="border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed">
+                              <div className="mb-1 font-mono text-[13px] font-semibold text-destructive">
+                                {dCopy.about.downloadFailedTitle}
+                              </div>
+                              <div className="break-words text-muted-foreground">
+                                {updateErrorInfo?.message || state.updateInfo?.error}
+                              </div>
+                              {Array.isArray(updateErrorInfo?.sources) && updateErrorInfo.sources.length > 1 && (
+                                <div className="mt-1 flex flex-col gap-0.5 font-mono text-[13px] text-muted-foreground">
+                                  {updateErrorInfo.sources.map((src, idx) => (
+                                    <div key={idx} className="break-all">
+                                      {formatUpdateSourceLabel(src.url)}: {src.message}
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                disabled={retryingUpdateDownload}
+                                className="hg-accent-btn min-w-[128px] border border-foreground/15 px-2 font-semibold"
+                                onClick={async () => {
+                                  if (retryingUpdateDownload) return;
+                                  setRetryingUpdateDownload(true);
+                                  try {
+                                    const res = await api.invoke("retryUpdateDownload", { rotateSource: true });
+                                    if (res?.snapshot) {
+                                      setState(res.snapshot);
+                                    }
+                                    if (res && res.ok === false && !res.cancelled) {
+                                      pushToast(res.downloadError?.message || res.error || dCopy.about.downloadFailedTitle, true);
+                                    }
+                                  } catch (err) {
+                                    pushToast(err?.message || String(err), true);
+                                  } finally {
+                                    setRetryingUpdateDownload(false);
+                                  }
+                                }}
+                              >
+                                <RefreshCw
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={cn(ICON_CLS.sm, retryingUpdateDownload && "animate-spin")}
+                                />
+                                <span>{dCopy.about.switchSourceRetryBtn}</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="min-w-[128px] px-2"
+                                onClick={() => {
+                                  const targetUrl =
+                                    updateErrorInfo?.url ||
+                                    state.updateInfo?.downloadUrl ||
+                                    state.updateInfo?.releaseUrl ||
+                                    state.updateInfo?.releasePage ||
+                                    "";
+                                  if (!targetUrl) {
+                                    pushToast(dCopy.about.downloadFailedTitle, true);
+                                    return;
+                                  }
+                                  void api.invoke("openExternalUrl", { url: targetUrl }).catch((err) => {
+                                    pushToast(err?.message || String(err), true);
+                                  });
+                                }}
+                              >
+                                <ArrowUpRight
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
+                                <span>{dCopy.about.browserDownloadBtn}</span>
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="outline"
+                                size="sm"
+                                className="min-w-[128px] px-2"
+                                disabled={!updateChecksumValue}
+                                onClick={async () => {
+                                  if (!updateChecksumValue) return;
+                                  await api.invoke("copyText", { text: updateChecksumValue });
+                                  pushToast(dCopy.about.copiedChecksumToast);
+                                }}
+                              >
+                                <Copy
+                                  size={ICON_SIZE.sm}
+                                  strokeWidth={ICON_STROKE}
+                                  className={ICON_CLS.sm}
+                                />
+                                <span>{dCopy.about.copyChecksumBtn}</span>
+                              </Button>
+                            </div>
+                          </div>
+                        )}
                       {state.updateInfo?.state === "ready_to_restart" &&
                         Number(state.updateInfo?.activeTaskCount || state.activeTaskCount || 0) > 0 && (
                           <div className="py-3">
