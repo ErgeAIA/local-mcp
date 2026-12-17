@@ -1302,6 +1302,8 @@ test("total duration deadline keeps a source's earlier HTTP status when the in-f
       assert.equal(err.sources[0].timedOut, true, "deadline abort must flag the source record as timedOut");
       assert.match(err.message, /超时/);
       assert.match(err.message, /HTTP 503/);
+      const aggregateMentions = (err.message.match(/总时长上限/g) || []).length;
+      assert.equal(aggregateMentions, 1, `aggregate message must mention the duration limit once, got: ${err.message}`);
       return true;
     }
   );
@@ -2113,9 +2115,65 @@ test("deadline timeout on a source without prior failures records one duration m
       assert.equal(mentions, 1, `duration limit must be mentioned once, got: ${err.sources[0].message}`);
       assert.match(err.sources[0].message, /180ms/);
       assert.match(err.message, /超时/);
+      const aggregateMentions = (err.message.match(/总时长上限/g) || []).length;
+      assert.equal(aggregateMentions, 1, `aggregate message must mention the duration limit once, got: ${err.message}`);
+      assert.match(err.message, /180ms/);
       return true;
     }
   );
+});
+
+test("sub-second stall timeout message reports milliseconds rather than 0s", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(2048, 317);
+  const held = [];
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    held.push(res); // never respond, so the 300ms stall timer fires
+  });
+  t.after(() => {
+    for (const res of held) {
+      try {
+        res.destroy();
+      } catch {}
+    }
+  });
+  const url = `${server.origin}/asset.msi`;
+  const controller = new AbortController();
+  const retries = [];
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir, {
+          rawUrl: url,
+          candidates: [url],
+          expectedSha256: sha256(payload),
+          expectedTotalBytes: payload.length,
+          concurrency: 1,
+          stallTimeoutMs: 300,
+          maxDurationMs: 5000,
+          retryBaseDelayMs: 200,
+          retryMaxDelayMs: 200,
+          retryJitterRatio: 0,
+          signal: controller.signal,
+          onRetry: (info) => {
+            retries.push(info);
+            controller.abort();
+          },
+        })
+      ),
+    (err) => {
+      assert.equal(err.downloadCode, "CANCELLED");
+      return true;
+    }
+  );
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0].code, "STALL_TIMEOUT");
+  assert.match(retries[0].message, /300ms/);
+  assert.equal(retries[0].message.includes("0s 无响应"), false, `must not show a rounded 0s stall: ${retries[0].message}`);
 });
 
 test("destination directory creation failure is DISK_WRITE_FAILED without leaking absolute paths", async (t) => {

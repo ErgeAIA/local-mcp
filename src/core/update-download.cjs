@@ -919,7 +919,7 @@ async function downloadUpdatePackage(options = {}) {
       const unlink = linkAbortSignal(signal, ctrl);
       const timer = setTimeout(() => {
         try {
-          ctrl.abort(createAttemptError("STALL_TIMEOUT", `下载超时（${Math.round(stallMs / 1000)}s 无响应）`));
+          ctrl.abort(createAttemptError("STALL_TIMEOUT", `下载超时（${formatDurationLimitMs(stallMs)} 无响应）`));
         } catch {}
       }, Math.max(50, timeoutMs));
       timer.unref?.();
@@ -1147,7 +1147,7 @@ async function downloadUpdatePackage(options = {}) {
       const deadlineBound = remaining <= stallMs;
       const stallReason = deadlineBound
         ? deadlineError()
-        : createAttemptError("STALL_TIMEOUT", `下载超时（${Math.round(stallMs / 1000)}s 无响应）`);
+        : createAttemptError("STALL_TIMEOUT", `下载超时（${formatDurationLimitMs(stallMs)} 无响应）`);
       stallTimer = setTimeout(() => {
         if (deadlineBound) onDeadline?.();
         try {
@@ -1888,8 +1888,12 @@ async function downloadUpdatePackage(options = {}) {
     if (!timedOut && !fatal && sources.length > 0 && sources.every((s) => s.code === "CHECKSUM_MISMATCH")) {
       code = "CHECKSUM_MISMATCH";
     }
+    const sourceRepeatsDurationLimit =
+      timedOut && sources.length === 1 && String(sources[0].message || "").includes("总时长上限");
     const prefix = timedOut
-      ? `更新包下载超时（超过 ${formatDurationLimitMs(maxDuration)} 总时长上限）`
+      ? sourceRepeatsDurationLimit
+        ? "更新包下载超时"
+        : `更新包下载超时（超过 ${formatDurationLimitMs(maxDuration)} 总时长上限）`
       : "更新包下载失败";
     // Multi-source failures stay compact here; per-source URL/code/message live in `sources`.
     const briefReason = (s) => (Number(s.httpStatus) > 0 ? `HTTP ${s.httpStatus}` : s.code || "DOWNLOAD_FAILED");
