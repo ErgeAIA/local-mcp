@@ -160,10 +160,9 @@ function isTrustedMirrorCandidate(rawUrl, mirrors) {
   return false;
 }
 
-function isTrustedUpdateUrl(rawUrl, { mirrors = [], allowLoopback = false, trustedRegex = null } = {}) {
+function isTrustedUpdateUrl(rawUrl, { mirrors = [], allowLoopback = false } = {}) {
   const input = String(rawUrl || "").trim();
   if (!input || input.length > 2048) return false;
-  if (trustedRegex instanceof RegExp && trustedRegex.test(input)) return true;
   if (hasUnsafeUrlPath(input)) return false;
   let parsed;
   try {
@@ -255,15 +254,70 @@ function parseManifestMirrors(manifest) {
   return out;
 }
 
-function createAttemptError(code, message, { httpStatus = 0, retryable = true, switchSource = true, cause = null } = {}) {
+const DISK_WRITE_ERROR_CODES = new Set(["ENOSPC", "EDQUOT", "EACCES", "EPERM", "EROFS", "EISDIR", "ENOTDIR"]);
+const DISK_WRITE_SYSCALLS = new Set(["open", "write", "close", "rename", "unlink", "fsync", "mkdir"]);
+const TIMEOUT_ABORT_CODES = new Set(["TOTAL_DURATION_EXCEEDED", "STALL_TIMEOUT", "ABORTED"]);
+
+function isDiskWriteError(err) {
+  let cur = err;
+  for (let depth = 0; depth < 4 && cur && typeof cur === "object"; depth += 1) {
+    const code = typeof cur.code === "string" ? cur.code.toUpperCase() : "";
+    if (DISK_WRITE_ERROR_CODES.has(code)) return true;
+    const syscall = typeof cur.syscall === "string" ? cur.syscall.toLowerCase() : "";
+    if (DISK_WRITE_SYSCALLS.has(syscall) && typeof cur.path === "string" && cur.path) return true;
+    cur = cur.cause || null;
+  }
+  return false;
+}
+
+function describeDiskWriteError(err) {
+  let code = "";
+  let syscall = "";
+  let fileName = "";
+  let cur = err;
+  for (let depth = 0; depth < 4 && cur && typeof cur === "object"; depth += 1) {
+    const curCode = typeof cur.code === "string" ? cur.code.toUpperCase() : "";
+    if (!code && DISK_WRITE_ERROR_CODES.has(curCode)) code = curCode;
+    const curSyscall = typeof cur.syscall === "string" ? cur.syscall.toLowerCase() : "";
+    if (!syscall && DISK_WRITE_SYSCALLS.has(curSyscall)) syscall = curSyscall;
+    if (!fileName && typeof cur.path === "string" && cur.path) fileName = path.basename(cur.path);
+    cur = cur.cause || null;
+  }
+  const detail = [code || syscall || "I/O error", fileName ? `file=${fileName}` : "", syscall ? `op=${syscall}` : ""]
+    .filter(Boolean)
+    .join(", ");
+  return `写入更新包失败 (${detail})，请检查磁盘空间与目录写权限`;
+}
+
+function formatDurationLimitMs(ms) {
+  const total = Math.max(0, Number(ms) || 0);
+  if (total < 1000) return `${Math.max(1, Math.round(total))}ms`;
+  const sec = total / 1000;
+  return Number.isInteger(sec) ? `${sec}s` : `${sec.toFixed(1)}s`;
+}
+
+function createAttemptError(
+  code,
+  message,
+  { httpStatus = 0, retryable = true, switchSource = true, fatal = false, cause = null } = {}
+) {
   const err = new Error(message);
   err.name = "UpdateDownloadError";
   err.downloadCode = code;
   err.httpStatus = Number(httpStatus) || 0;
   err.retryable = Boolean(retryable);
   err.switchSource = switchSource !== false;
+  err.fatal = Boolean(fatal);
   if (cause) err.cause = cause;
   return err;
+}
+
+function createDiskWriteError(err) {
+  return createAttemptError("DISK_WRITE_FAILED", describeDiskWriteError(err), {
+    retryable: false,
+    switchSource: false,
+    fatal: true,
+  });
 }
 
 function createDownloadError({
@@ -323,6 +377,7 @@ function classifyDownloadFailure(err, { cancelled = false } = {}) {
       httpStatus: Number(err.httpStatus) || 0,
       retryable: err.retryable !== false,
       switchSource: err.switchSource !== false,
+      fatal: Boolean(err.fatal),
     };
   }
   const httpStatus = Number(err && err.httpStatus) || 0;
@@ -333,6 +388,16 @@ function classifyDownloadFailure(err, { cancelled = false } = {}) {
       httpStatus,
       retryable: isRetryableHttpStatus(httpStatus),
       switchSource: true,
+    };
+  }
+  if (isDiskWriteError(err)) {
+    return {
+      code: "DISK_WRITE_FAILED",
+      message: describeDiskWriteError(err),
+      httpStatus: 0,
+      retryable: false,
+      switchSource: false,
+      fatal: true,
     };
   }
   if (err && (err.name === "AbortError" || err.code === "ABORT_ERR")) {
@@ -508,6 +573,39 @@ function removeFileSafe(filePath) {
   } catch {}
 }
 
+/*
+ * Multi-source update download state machine.
+ *
+ * Every invocation runs the same ordered-source state machine even when only one trusted
+ * source is configured, so mirror configuration is purely additive.
+ *
+ * Per-source loop: try the active source -> on failure record the reason for that source ->
+ *   - CHECKSUM_MISMATCH: discard partial data and exclude that source so a bad source is
+ *     never retried in place. Single-connection resume may continue across trusted sources,
+ *     which taints the attempt as `mixedSource`; if such an attempt fails SHA-256 the source
+ *     is NOT excluded - the mixed partial is dropped and the source is retried from byte 0.
+ *     Segmented resume state is only reused for the exact same activeUrl.
+ *   - other non-retryable failures (4xx except 408/429, SOURCE_CHANGED, UNTRUSTED_REDIRECT):
+ *     exclude that source and switch.
+ *   - retryable failures (5xx, 408/429, network resets, stalls, truncation): switch to an
+ *     untried source immediately; once every usable source had a turn, sleep with
+ *     exponential backoff + jitter and start another round.
+ *   - fatal local failures (DISK_WRITE_FAILED, CHECKSUM_UNAVAILABLE, verify failure):
+ *     stop all network I/O and report without switching sources.
+ * The total duration cap (default 30 min) bounds every wait, probe and in-flight attempt.
+ *
+ * Error codes surfaced in `downloadError.code` / `downloadError.sources[].code`:
+ *   TOTAL_DURATION_EXCEEDED  overall cap hit (per-source prior reasons are preserved)
+ *   CHECKSUM_MISMATCH        all/remaining sources served bytes that failed SHA-256
+ *   CHECKSUM_UNAVAILABLE     no expected SHA-256 available; package is rejected unverified
+ *   DISK_WRITE_FAILED        local write/open failed (ENOSPC, EACCES, EISDIR, ...); not retried
+ *   UNTRUSTED_REDIRECT       redirect left the trusted-domain whitelist; body not consumed
+ *   SOURCE_CHANGED           segmented source changed its total length; partial data cleared
+ *   RANGE_UNSUPPORTED        server ignored Range; falls back to single connection
+ *   HTTP_<status>            non-2xx response (retryable only for 408/429/5xx)
+ *   STALL_TIMEOUT / TRUNCATED_RESPONSE / network errno codes: retryable
+ *   CANCELLED                user aborted; `.part` and segment files are kept for resume
+ */
 async function downloadUpdatePackage(options = {}) {
   const {
     destPath,
@@ -571,7 +669,7 @@ async function downloadUpdatePackage(options = {}) {
   const deadlineError = () =>
     createAttemptError(
       "TOTAL_DURATION_EXCEEDED",
-      `下载超时：超过总时长上限（${Math.max(1, Math.round(maxDuration / 1000))}s）`,
+      `下载超时：超过总时长上限（${formatDurationLimitMs(maxDuration)}）`,
       { retryable: false, switchSource: false }
     );
   const remainingMs = () => deadline - now();
@@ -860,11 +958,55 @@ async function downloadUpdatePackage(options = {}) {
     resetStall,
     externalSignal,
     attemptSignal,
+    onWriteError,
   }) {
     let written = 0;
+    let failed = null;
+    let iterator = null;
+    let ending = false;
     const ws = fs.createWriteStream(filePath, { flags });
+
+    const cancelBody = () => {
+      try {
+        const ret = iterator?.return?.();
+        if (ret && typeof ret.catch === "function") ret.catch(() => {});
+      } catch {}
+      try {
+        const ret = res?.body?.cancel?.();
+        if (ret && typeof ret.catch === "function") ret.catch(() => {});
+      } catch {}
+    };
+
+    const failWrite = (err) => {
+      if (!failed) {
+        failed = err instanceof Error ? err : new Error(String(err || "write failed"));
+      }
+      // Stop network reads immediately: abort the fetch attempt and cancel the response body
+      // so a failing disk never turns into a retry storm that keeps consuming bandwidth.
+      try {
+        onWriteError?.(failed);
+      } catch {}
+      cancelBody();
+      try {
+        ws.destroy();
+      } catch {}
+    };
+
+    const onWsError = (err) => failWrite(err);
+    const onWsClose = () => {
+      if (!ending && !failed) {
+        const err = new Error("下载文件写入流提前关闭");
+        err.code = "ERR_STREAM_PREMATURE_CLOSE";
+        err.syscall = "write";
+        failWrite(err);
+      }
+    };
+    ws.on("error", onWsError);
+    ws.on("close", onWsClose);
+
     const closeStreamSafe = () =>
       new Promise((resolve) => {
+        ending = true;
         if (ws.closed || ws.destroyed) {
           resolve();
           return;
@@ -889,7 +1031,7 @@ async function downloadUpdatePackage(options = {}) {
       });
     const waitDrain = () =>
       new Promise((resolve) => {
-        if (ws.closed || ws.destroyed) {
+        if (ws.closed || ws.destroyed || failed) {
           resolve();
           return;
         }
@@ -905,42 +1047,51 @@ async function downloadUpdatePackage(options = {}) {
         ws.once("error", onDone);
         if (attemptSignal) attemptSignal.addEventListener("abort", onDone, { once: true });
       });
+    const assertHealthy = () => {
+      if (failed) throw failed;
+      if (externalSignal?.aborted) throw cancelledError();
+      if (attemptSignal?.aborted) throw attemptSignal.reason || createAttemptError("ABORTED", "下载已中止", { retryable: true });
+    };
+
     try {
-      await new Promise((resolve, reject) => {
-        let settled = false;
-        const finish = (err) => {
-          if (settled) return;
-          settled = true;
-          if (err) reject(err);
-          else resolve();
-        };
-        ws.on("error", finish);
-        (async () => {
-          try {
-            for await (const chunk of res.body) {
-              if (externalSignal?.aborted) throw cancelledError();
-              if (attemptSignal?.aborted) throw attemptSignal.reason || createAttemptError("ABORTED", "下载已中止", { retryable: true });
-              resetStall?.();
-              const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              if (!buf.length) continue;
-              if (onChunk) await onChunk(buf);
-              if (externalSignal?.aborted) throw cancelledError();
-              if (!ws.write(buf)) {
-                await waitDrain();
-              }
-              if (externalSignal?.aborted) throw cancelledError();
-              if (attemptSignal?.aborted) throw attemptSignal.reason || createAttemptError("ABORTED", "下载已中止", { retryable: true });
-              written += buf.length;
-            }
-            await closeStreamSafe();
-            finish();
-          } catch (err) {
-            await closeStreamSafe();
-            finish(err);
-          }
-        })();
-      });
+      assertHealthy();
+      iterator = res.body[Symbol.asyncIterator]();
+      while (true) {
+        assertHealthy();
+        const step = await iterator.next();
+        if (step.done) break;
+        assertHealthy();
+        resetStall?.();
+        const chunk = step.value;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (!buf.length) continue;
+        if (onChunk) await onChunk(buf);
+        assertHealthy();
+        let canContinue = true;
+        try {
+          canContinue = ws.write(buf);
+        } catch (writeErr) {
+          failWrite(writeErr);
+          throw failed;
+        }
+        written += buf.length;
+        if (!canContinue) {
+          await waitDrain();
+          assertHealthy();
+        }
+      }
+      ending = true;
+      await closeStreamSafe();
+      if (failed) throw failed;
+    } catch (err) {
+      cancelBody();
+      try {
+        await closeStreamSafe();
+      } catch {}
+      throw failed || err;
     } finally {
+      ws.removeListener("error", onWsError);
+      ws.removeListener("close", onWsClose);
       try {
         if (!ws.closed && !ws.destroyed) ws.destroy();
       } catch {}
@@ -991,7 +1142,12 @@ async function downloadUpdatePackage(options = {}) {
     let meta = readMeta();
     const metaShaMismatch =
       Boolean(meta && meta.expectedSha256) && String(meta.expectedSha256 || "") !== normalizedExpectedSha;
-    if (meta && (meta.url !== rawUrl || (meta.mode && meta.mode !== "single") || metaShaMismatch)) {
+    if (
+      meta &&
+      (meta.url !== rawUrl ||
+        (meta.mode && meta.mode !== "single") ||
+        metaShaMismatch)
+    ) {
       cleanupAllParts();
       meta = null;
     }
@@ -1006,6 +1162,14 @@ async function downloadUpdatePackage(options = {}) {
       meta = null;
       offset = 0;
     }
+    // Mirror -> fallback resume keeps Range continuity across trusted sources, but bytes from
+    // another source (or an unknown legacy origin) mark this attempt as "mixed". If a mixed
+    // attempt fails SHA-256 the source is not blacklisted: partial data is discarded and the
+    // source is retried once from byte zero. The taint is persisted in meta so it survives
+    // further retries of the same attempt.
+    let crossSourceResume = Boolean(
+      offset > 0 && (Boolean(meta && meta.mixedSource) || String(meta?.activeUrl || "") !== sourceUrl)
+    );
     if (total > 0) totalBytesKnown = total;
     downloadedNow = offset;
     resetSpeedSample(offset);
@@ -1053,7 +1217,7 @@ async function downloadUpdatePackage(options = {}) {
         if (offset > 0 && remoteTotal > 0 && offset === remoteTotal) {
           totalBytesKnown = remoteTotal;
           downloadedNow = offset;
-          return { totalBytes: remoteTotal, bytes: offset };
+          return { totalBytes: remoteTotal, bytes: offset, crossSourceResume };
         }
         cleanupAllParts();
         throw createAttemptError("HTTP_416", "HTTP 416 range mismatch", { httpStatus: 416, retryable: true });
@@ -1102,6 +1266,7 @@ async function downloadUpdatePackage(options = {}) {
         flags = "w";
         offset = 0;
         received = 0;
+        crossSourceResume = false;
         totalBytes = Number(res.headers?.get?.("content-length") || 0);
       }
       if (totalBytes > 0) totalBytesKnown = totalBytes;
@@ -1116,6 +1281,7 @@ async function downloadUpdatePackage(options = {}) {
         lastModified,
         totalBytes: totalBytesKnown || totalBytes || received,
         expectedSha256: normalizedExpectedSha,
+        mixedSource: crossSourceResume,
       });
 
       downloadedNow = received;
@@ -1167,6 +1333,13 @@ async function downloadUpdatePackage(options = {}) {
         resetStall: timers.resetStall,
         externalSignal: signal,
         attemptSignal: ctrl.signal,
+        onWriteError: (writeErr) => {
+          if (!ctrl.signal.aborted) {
+            try {
+              ctrl.abort(createDiskWriteError(writeErr));
+            } catch {}
+          }
+        },
         onChunk: async (buf) => {
           await limiter.consume(buf.length);
           received += buf.length;
@@ -1181,7 +1354,7 @@ async function downloadUpdatePackage(options = {}) {
       if (totalBytesKnown > 0 && received > totalBytesKnown) {
         throw createAttemptError("SIZE_MISMATCH", `下载体积超出预期 (${received}/${totalBytesKnown} bytes)`, { retryable: true });
       }
-      return { totalBytes: totalBytesKnown || received, bytes: received };
+      return { totalBytes: totalBytesKnown || received, bytes: received, crossSourceResume };
     } catch (err) {
       if (isCancelled()) throw cancelledError();
       const reason = ctrl.signal.reason;
@@ -1220,6 +1393,7 @@ async function downloadUpdatePackage(options = {}) {
       existingMeta &&
         existingMeta.mode === "segmented" &&
         existingMeta.url === rawUrl &&
+        existingMeta.activeUrl === sourceUrl &&
         Number(existingMeta.totalBytes) === total &&
         Number(existingMeta.segmentCount) === segs.length &&
         String(existingMeta.expectedSha256 || "") === normalizedExpectedSha &&
@@ -1389,6 +1563,13 @@ async function downloadUpdatePackage(options = {}) {
             resetStall: timers.resetStall,
             externalSignal: signal,
             attemptSignal: ctrl.signal,
+            onWriteError: (writeErr) => {
+              if (!ctrl.signal.aborted) {
+                try {
+                  ctrl.abort(createDiskWriteError(writeErr));
+                } catch {}
+              }
+            },
             onChunk: async (buf) => {
               await limiter.consume(buf.length);
               seg.have += buf.length;
@@ -1416,6 +1597,14 @@ async function downloadUpdatePackage(options = {}) {
           const reason = ctrl.signal.reason;
           const effectiveErr = reason && reason.downloadCode ? reason : err;
           const failure = classifyDownloadFailure(effectiveErr);
+          if (failure.fatal) {
+            throw createAttemptError(failure.code, failure.message, {
+              httpStatus: failure.httpStatus,
+              retryable: false,
+              switchSource: false,
+              fatal: true,
+            });
+          }
           if (failure.code === "RANGE_UNSUPPORTED" || failure.code === "UNTRUSTED_REDIRECT") {
             throw createAttemptError(failure.code, failure.message, {
               httpStatus: failure.httpStatus,
@@ -1655,17 +1844,24 @@ async function downloadUpdatePackage(options = {}) {
     if (!timedOut && !fatal && sources.length > 0 && sources.every((s) => s.code === "CHECKSUM_MISMATCH")) {
       code = "CHECKSUM_MISMATCH";
     }
-    const reasonText = sources.map((s) => `${s.url}: ${s.message}`).join("; ") || "无可用下载源";
     const prefix = timedOut
-      ? `更新包下载超时（超过 ${Math.max(1, Math.round(maxDuration / 1000))} 秒总时长上限）`
+      ? `更新包下载超时（超过 ${formatDurationLimitMs(maxDuration)} 总时长上限）`
       : "更新包下载失败";
-    const message = `${prefix}（已尝试 ${Math.max(sources.length, 1)} 个源）: ${reasonText}`;
-    const canSwitch = trustedList.length > 1;
-    const retryAllowed = timedOut || Boolean(last.retryable);
+    // Multi-source failures stay compact here; per-source URL/code/message live in `sources`.
+    const briefReason = (s) => (Number(s.httpStatus) > 0 ? `HTTP ${s.httpStatus}` : s.code || "DOWNLOAD_FAILED");
+    const message =
+      sources.length > 1
+        ? `${prefix}（已尝试 ${sources.length} 个源: ${sources.map(briefReason).join(", ")}）`
+        : sources.length === 1
+          ? `${prefix}: ${sources[0].url}: ${sources[0].message}`
+          : `${prefix}: 无可用下载源`;
+    const diskFatal = Boolean(fatal) && code === "DISK_WRITE_FAILED";
+    const canSwitch = !fatal && trustedList.length > 1;
+    const retryAllowed = timedOut || Boolean(last.retryable) || diskFatal;
     const actions = Array.from(
       new Set([...(canSwitch ? ["switch_source"] : []), ...(retryAllowed ? ["retry"] : []), "open_browser", "copy_checksum"])
     );
-    const action = canSwitch ? "switch_source" : retryAllowed ? "retry" : "open_browser";
+    const action = diskFatal ? "retry" : canSwitch ? "switch_source" : retryAllowed ? "retry" : "open_browser";
     return createDownloadError({
       code,
       message,
@@ -1693,6 +1889,19 @@ async function downloadUpdatePackage(options = {}) {
     }
     const retryable = Boolean(failure.retryable);
     const isChecksum = failure.code === "CHECKSUM_MISMATCH";
+    if (isChecksum && failure.mixedSourceBytes) {
+      // The file was assembled while resuming across sources, so a checksum failure may come
+      // from foreign prefix bytes rather than this source. Do not blacklist it: drop the
+      // mixed data (already cleaned) and retry this same source once from byte zero.
+      triedMap.delete(sourceUrl);
+      if (lastErrorInfo && lastErrorInfo.url === sourceUrl) lastErrorInfo = null;
+      roundAttempted.add(sourceUrl);
+      resetSpeedSample(0);
+      downloadedNow = 0;
+      emitProgress({ force: true, retrying: true });
+      log?.("warn", `Discarding mixed-source partial data for ${sourceUrl}; retrying from byte zero`);
+      return { done: false };
+    }
     if (isChecksum) {
       checksumFailed.add(sourceUrl);
     } else if (!retryable) {
@@ -1808,12 +2017,27 @@ async function downloadUpdatePackage(options = {}) {
       const failure = classifyDownloadFailure(err);
       if (failure.code === "CANCELLED") throw cancelledError();
       if (remainingMs() <= 0) {
-        recordTried(
-          activeSource,
-          failure.code === "TOTAL_DURATION_EXCEEDED"
-            ? failure
-            : { ...failure, message: `${failure.message}（总时长上限 ${Math.max(1, Math.round(maxDuration / 1000))}s 已到）` }
-        );
+        // The deadline aborts whatever attempt is in flight. If this source already has a
+        // concrete failure recorded, keep that reason (code/httpStatus/message) and only mark
+        // it as timed out; the generic timeout reason is recorded only for a source that has
+        // no recorded failure yet, so the per-source list always shows the real cause.
+        const prev = triedMap.get(activeSource);
+        if (prev) {
+          prev.attempts += 1;
+          prev.timedOut = true;
+          triedMap.set(activeSource, prev);
+        } else if (TIMEOUT_ABORT_CODES.has(failure.code)) {
+          recordTried(activeSource, {
+            ...failure,
+            code: "TOTAL_DURATION_EXCEEDED",
+            message: `${failure.message}（总时长上限 ${formatDurationLimitMs(maxDuration)} 已到）`,
+          });
+        } else {
+          recordTried(activeSource, {
+            ...failure,
+            message: `${failure.message}（总时长上限 ${formatDurationLimitMs(maxDuration)} 已到）`,
+          });
+        }
         throw buildAggregateError({ timedOut: true });
       }
       const decision = await handleFailure(activeSource, failure);
@@ -1880,6 +2104,7 @@ async function downloadUpdatePackage(options = {}) {
       retryable: Boolean(verifyRes.retryable),
       switchSource: verifyRes.switchSource !== false,
       fatal: Boolean(verifyRes.fatal),
+      mixedSourceBytes: Boolean(downloaded.crossSourceResume) && (verifyRes.code || "CHECKSUM_MISMATCH") === "CHECKSUM_MISMATCH",
     };
     cleanupAllParts({ includeDest: true, includeVerified: true });
     const decision = await handleFailure(activeSource, verifyFailure);
@@ -1917,6 +2142,14 @@ function serializeDownloadError(err, extra = {}) {
   };
 }
 
+function sanitizeDownloadErrorUrl(serialized, isTrustedUrl) {
+  if (!serialized || typeof serialized !== "object") return serialized;
+  const url = String(serialized.url || "").trim();
+  if (!url) return serialized;
+  const trusted = typeof isTrustedUrl === "function" && Boolean(isTrustedUrl(url));
+  return trusted ? serialized : { ...serialized, url: "" };
+}
+
 module.exports = {
   DEFAULT_DOWNLOAD_CONCURRENCY,
   MAX_DOWNLOAD_CONCURRENCY,
@@ -1938,9 +2171,13 @@ module.exports = {
   parseManifestMirrors,
   classifyDownloadFailure,
   isRetryableHttpStatus,
+  isDiskWriteError,
+  describeDiskWriteError,
+  formatDurationLimitMs,
   computeBackoffDelay,
   createDownloadError,
   serializeDownloadError,
+  sanitizeDownloadErrorUrl,
   downloadUpdatePackage,
   hashFileSha256,
 };

@@ -482,7 +482,9 @@ function formatUpdateSpeed(bytesPerSec) {
 }
 
 function formatUpdateEta(seconds) {
-  const total = Math.max(0, Math.ceil(Number(seconds) || 0));
+  const raw = Number(seconds) || 0;
+  if (raw > 0 && raw < 1) return `${Math.max(1, Math.round(raw * 1000))}ms`;
+  const total = Math.max(0, Math.ceil(raw));
   if (total <= 0) return "";
   if (total < 60) return `${total}s`;
   const m = Math.floor(total / 60);
@@ -7441,16 +7443,16 @@ export default function App() {
                       {!state.updateInfo?.downloading &&
                         !state.updateInfo?.retrying &&
                         !state.updateInfo?.verifying &&
-                        (updateErrorInfo || state.updateInfo?.error) && (
-                          <div className="flex flex-col gap-2 py-3">
+                        updateErrorInfo && (
+                          <div className="flex flex-col gap-2 py-3" data-update-download-error>
                             <div className="border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed">
                               <div className="mb-1 font-mono text-[13px] font-semibold text-destructive">
                                 {dCopy.about.downloadFailedTitle}
                               </div>
                               <div className="break-words text-muted-foreground">
-                                {updateErrorInfo?.message || state.updateInfo?.error}
+                                {updateErrorInfo.message || state.updateInfo?.error}
                               </div>
-                              {Array.isArray(updateErrorInfo?.sources) && updateErrorInfo.sources.length > 1 && (
+                              {Array.isArray(updateErrorInfo.sources) && updateErrorInfo.sources.length > 1 && (
                                 <div className="mt-1 flex flex-col gap-0.5 font-mono text-[13px] text-muted-foreground">
                                   {updateErrorInfo.sources.map((src, idx) => (
                                     <div key={idx} className="break-all">
@@ -7538,6 +7540,22 @@ export default function App() {
                                 />
                                 <span>{dCopy.about.copyChecksumBtn}</span>
                               </Button>
+                            </div>
+                          </div>
+                        )}
+                      {!state.updateInfo?.downloading &&
+                        !state.updateInfo?.retrying &&
+                        !state.updateInfo?.verifying &&
+                        !updateErrorInfo &&
+                        state.updateInfo?.error && (
+                          <div className="py-3" data-update-check-error>
+                            <div className="border-l-2 border-destructive/70 pl-3 text-[13.5px] leading-relaxed">
+                              <div className="mb-1 font-mono text-[13px] font-semibold text-destructive">
+                                {dCopy.about.checkFailedTitle}
+                              </div>
+                              <div className="break-words text-muted-foreground">
+                                {state.updateInfo.error}
+                              </div>
                             </div>
                           </div>
                         )}

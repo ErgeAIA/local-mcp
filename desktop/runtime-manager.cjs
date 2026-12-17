@@ -120,6 +120,7 @@ const {
   isTrustedUpdateUrl,
   downloadUpdatePackage,
   serializeDownloadError,
+  sanitizeDownloadErrorUrl,
 } = require("../src/core/update-download.cjs");
 
 const execFileAsync = promisify(execFile);
@@ -3179,11 +3180,19 @@ class RuntimeManager extends EventEmitter {
     sessionAbortCtrl = new AbortController(),
     prevSettled = null,
   } = {}) {
+    // Capture the source that failed in the previous run before any status reset below clears
+    // downloadError/downloadSource, so rotateSource always moves past the real failed source.
+    const lastFailedSource = String(
+      this.updateInfo?.downloadError?.source || this.updateInfo?.downloadSource || ""
+    ).trim();
     const isSessionActive = () =>
       !this.disposed &&
       sessionId > 0 &&
       this._downloadSessionId === sessionId &&
       !sessionAbortCtrl.signal.aborted;
+
+    const sanitizeDownloadError = (serialized) =>
+      sanitizeDownloadErrorUrl(serialized, (candidateUrl) => this.isTrustedUpdateDownloadUrl(candidateUrl));
 
     const updateSessionInfo = (patch) => {
       if (!isSessionActive()) return false;
@@ -3510,11 +3519,8 @@ class RuntimeManager extends EventEmitter {
         }
       }
 
-      if (rotateSource && downloadCandidates.length > 1) {
-        const lastSource = String(
-          this.updateInfo?.downloadError?.source || this.updateInfo?.downloadSource || ""
-        ).trim();
-        let lastIdx = downloadCandidates.indexOf(lastSource);
+      if (rotateSource && lastFailedSource && downloadCandidates.length > 1) {
+        let lastIdx = downloadCandidates.indexOf(lastFailedSource);
         if (lastIdx < 0) lastIdx = 0;
         downloadCandidates = [
           ...downloadCandidates.slice(lastIdx + 1),
@@ -3605,7 +3611,7 @@ class RuntimeManager extends EventEmitter {
           attempt: this.updateInfo.downloadAttempt || 0,
           lastSourceSwitchReason: this.updateInfo.lastSourceSwitchReason || "",
         });
-        dlErr.downloadError = serialized;
+        dlErr.downloadError = sanitizeDownloadError(serialized);
         throw dlErr;
       }
 
@@ -3665,7 +3671,7 @@ class RuntimeManager extends EventEmitter {
           fullDlUrl !== this.updateInfo.releasePage &&
           trustedHostRe.test(fullDlUrl)
       );
-      const serializedDownloadError =
+      const serializedDownloadError = sanitizeDownloadError(
         err && err.downloadError
           ? err.downloadError
           : serializeDownloadError(err, {
@@ -3673,7 +3679,8 @@ class RuntimeManager extends EventEmitter {
               source: this.updateInfo.downloadSource || rawUrl,
               attempt: this.updateInfo.downloadAttempt || 0,
               lastSourceSwitchReason: this.updateInfo.lastSourceSwitchReason || "",
-            });
+            })
+      );
       if (
         updateSessionInfo({
           readyToApply: false,

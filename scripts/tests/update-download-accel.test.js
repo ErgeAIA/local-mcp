@@ -25,10 +25,14 @@ const {
   buildMirrorCandidateUrls,
   parseManifestMirrors,
   computeBackoffDelay,
+  formatDurationLimitMs,
   classifyDownloadFailure,
+  sanitizeDownloadErrorUrl,
   downloadUpdatePackage,
 } = require("../../src/core/update-download.cjs");
 const { RuntimeManager } = require("../../desktop/runtime-manager.cjs");
+const nodeFs = require("node:fs");
+const { Writable } = require("node:stream");
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -310,9 +314,12 @@ test("checksum mismatch on one source discards its data, switches source and red
       ),
     (err) => {
       assert.equal(err.code, "CHECKSUM_MISMATCH");
-      assert.match(err.message, /SHA-256/);
+      // Multi-source aggregate message stays brief; the checksum detail lives in `sources`.
+      assert.match(err.message, /已尝试 2 个源/);
+      assert.match(err.message, /CHECKSUM_MISMATCH/);
       assert.equal(err.sources.length, 2);
       assert.ok(err.sources.every((s) => s.code === "CHECKSUM_MISMATCH"));
+      assert.ok(err.sources.every((s) => /SHA-256/.test(s.message)));
       assert.equal(err.action, "switch_source");
       assert.ok(err.actions.includes("open_browser"));
       assert.ok(err.actions.includes("copy_checksum"));
@@ -377,10 +384,11 @@ test("all sources failing returns an actionable aggregate error with per-source 
           [urlB, "HTTP_403", 403],
         ]
       );
-      assert.match(err.message, /HTTP 404/);
-      assert.match(err.message, /HTTP 403/);
-      assert.ok(err.message.includes(urlA));
-      assert.ok(err.message.includes(urlB));
+      assert.match(err.message, /已尝试 2 个源: HTTP 404, HTTP 403/);
+      assert.equal(err.message.includes(urlA), false, "multi-source summary must stay brief and leave URLs to sources[]");
+      assert.equal(err.message.includes(urlB), false);
+      assert.match(err.sources[0].message, /HTTP 404/);
+      assert.match(err.sources[1].message, /HTTP 403/);
       return true;
     }
   );
@@ -757,7 +765,8 @@ test("segmented progress persists across restart: new invocation resumes each se
   const total = 192 * 1024;
   const payload = makePayload(total, 97);
   const expectedSha = sha256(payload);
-  const firstServer = await listen(t, (req, res) => {
+  let phase = "partial";
+  const server = await listen(t, (req, res) => {
     if (req.method === "HEAD") {
       res.writeHead(200, { "content-length": String(total), "accept-ranges": "bytes" }).end();
       return;
@@ -772,9 +781,9 @@ test("segmented progress persists across restart: new invocation resumes each se
       "content-range": `bytes ${range.start}-${range.end}/${total}`,
       "content-length": String(slice.length),
     });
-    res.write(slice.subarray(0, 12000));
+    res.write(slice.subarray(0, phase === "partial" ? 12000 : slice.length));
   });
-  const url1 = `${firstServer.origin}/asset.msi`;
+  const url1 = `${server.origin}/asset.msi`;
   const opts = moduleOptions(dir, {
     rawUrl: url1,
     candidates: [url1],
@@ -807,6 +816,7 @@ test("segmented progress persists across restart: new invocation resumes each se
   const meta = JSON.parse(await readFile(opts.metaPath, "utf8"));
   assert.equal(meta.mode, "segmented");
   assert.equal(meta.segmentCount, 3);
+  assert.equal(meta.activeUrl, url1);
   const persistedSizes = [];
   for (let i = 0; i < 3; i += 1) {
     const segPath = `${opts.partPath}.seg${i}`;
@@ -815,32 +825,22 @@ test("segmented progress persists across restart: new invocation resumes each se
   }
   assert.ok(persistedSizes.every((size) => size > 0));
 
+  phase = "full";
   const resumeRanges = [];
-  const secondServer = await listen(t, (req, res) => {
-    if (req.method === "HEAD") {
-      res.writeHead(200, { "content-length": String(total), "accept-ranges": "bytes" }).end();
-      return;
-    }
-    const rangeHeader = String(req.headers.range || "");
-    resumeRanges.push(rangeHeader);
-    const range = parseRangeHeader(rangeHeader);
-    const slice = payload.subarray(range.start, range.end + 1);
-    res.writeHead(206, {
-      "content-range": `bytes ${range.start}-${range.end}/${total}`,
-      "content-length": String(slice.length),
-    });
-    res.end(slice);
-  });
-  const url2 = `${secondServer.origin}/asset.msi`;
   const second = await downloadUpdatePackage({
     ...moduleOptions(dir, {
       rawUrl: url1,
-      candidates: [url2],
+      candidates: [url1],
       expectedSha256: expectedSha,
       expectedTotalBytes: total,
       rangeThresholdBytes: 16 * 1024,
       concurrency: 3,
+      onProgress: () => {},
     }),
+    fetchImpl: (input, init) => {
+      if (init?.headers?.Range) resumeRanges.push(String(init.headers.Range));
+      return fetch(input, init);
+    },
   });
   assert.equal(second.ok, true);
   assert.equal(second.mode, "segmented");
@@ -1091,6 +1091,7 @@ test("UI copy locales include download progress, retry and actionable error labe
     "copyChecksumBtn",
     "copiedChecksumToast",
     "downloadFailedTitle",
+    "checkFailedTitle",
   ];
   for (const [code, copy] of Object.entries(UI_LOCALES)) {
     const about = copy.desktop?.about || {};
@@ -1236,4 +1237,829 @@ test("pruneDownloadedUpdates retains live segmented artifacts and removes outdat
   assert.ok(res.removed.includes(orphanMeta));
   assert.ok(res.kept.includes(freshSeg));
   assert.ok(res.kept.includes(freshMeta));
+});
+
+test("duration limit formatting uses milliseconds or one decimal instead of rounding sub-second caps", () => {
+  assert.equal(formatDurationLimitMs(0), "1ms");
+  assert.equal(formatDurationLimitMs(160), "160ms");
+  assert.equal(formatDurationLimitMs(999), "999ms");
+  assert.equal(formatDurationLimitMs(1000), "1s");
+  assert.equal(formatDurationLimitMs(1500), "1.5s");
+  assert.equal(formatDurationLimitMs(30 * 60 * 1000), "1800s");
+});
+
+test("total duration deadline keeps a source's earlier HTTP status when the in-flight attempt is aborted", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(4096, 137);
+  let gets = 0;
+  const held = [];
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    gets += 1;
+    if (gets === 1) {
+      res.writeHead(503).end("unavailable");
+      return;
+    }
+    // Second attempt stays in flight until the total-duration deadline aborts it.
+    held.push(res);
+    res.writeHead(200, { "content-length": String(payload.length) });
+    res.write(payload.subarray(0, 16));
+  });
+  t.after(() => {
+    for (const res of held) {
+      try {
+        res.destroy();
+      } catch {}
+    }
+  });
+  const url = `${server.origin}/asset.msi`;
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir, {
+          rawUrl: url,
+          candidates: [url],
+          expectedSha256: sha256(payload),
+          expectedTotalBytes: payload.length,
+          concurrency: 1,
+          stallTimeoutMs: 5000,
+          maxDurationMs: 220,
+          retryBaseDelayMs: 10,
+          retryMaxDelayMs: 20,
+          retryJitterRatio: 0,
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, "TOTAL_DURATION_EXCEEDED");
+      assert.equal(err.sources.length, 1);
+      assert.equal(err.sources[0].url, url);
+      assert.equal(err.sources[0].code, "HTTP_503", "deadline abort must not replace the recorded HTTP status");
+      assert.equal(err.sources[0].httpStatus, 503);
+      assert.match(err.message, /超时/);
+      assert.match(err.message, /HTTP 503/);
+      return true;
+    }
+  );
+  assert.ok(gets >= 2, `expected an in-flight retry at deadline, got ${gets} requests`);
+});
+
+test("disk write failure (unwritable target) stops after one request with DISK_WRITE_FAILED and no progress growth", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(64 * 1024, 139);
+  const expectedSha = sha256(payload);
+  const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
+  const partPath = `${destPath}.part`;
+  await mkdir(partPath, { recursive: true }); // part path is a directory -> write stream open fails
+  let gets = 0;
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    gets += 1;
+    res.writeHead(200, { "content-length": String(payload.length) });
+    res.write(payload.subarray(0, 8192));
+  });
+  const url = `${server.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const progress = [];
+  const startedAt = Date.now();
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir, {
+          rawUrl: url,
+          candidates: [url],
+          expectedSha256: expectedSha,
+          expectedTotalBytes: payload.length,
+          concurrency: 1,
+          onProgress: (patch) => progress.push(patch),
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, "DISK_WRITE_FAILED");
+      assert.equal(err.retryable, false);
+      assert.equal(err.action, "retry");
+      assert.ok(err.actions.includes("retry"));
+      assert.ok(err.actions.includes("open_browser"));
+      assert.equal(err.actions.includes("switch_source"), false, "disk failures must not offer source switching");
+      assert.match(err.message, /写入更新包失败/);
+      assert.equal(err.message.includes(dir), false, "error message must not leak absolute local paths");
+      assert.equal(err.message.includes(partPath), false);
+      assert.equal(err.sources.length, 1);
+      assert.equal(err.sources[0].code, "DISK_WRITE_FAILED");
+      return true;
+    }
+  );
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 1500, `disk write failure should abort quickly, took ${elapsed}ms`);
+  assert.equal(gets, 1, "disk write failure must not be retried as a network error");
+  const countAtFailure = progress.length;
+  await delay(80);
+  assert.equal(progress.length, countAtFailure, "progress must stop growing after a write failure");
+  assert.equal(existsSync(destPath), false);
+});
+
+test("injected mid-stream write error (ENOSPC) cancels the response body and stops progress", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(512 * 1024, 149);
+  const expectedSha = sha256(payload);
+  const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
+  const partPath = `${destPath}.part`;
+  const expectedShaText = expectedSha;
+  let gets = 0;
+  let serverSent = 0;
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    gets += 1;
+    res.writeHead(200, { "content-length": String(payload.length) });
+    let offset = 0;
+    const pump = () => {
+      while (offset < payload.length && !res.destroyed) {
+        const chunk = payload.subarray(offset, offset + 32 * 1024);
+        offset += chunk.length;
+        serverSent += chunk.length;
+        if (!res.write(chunk)) {
+          res.once("drain", pump);
+          return;
+        }
+      }
+      if (offset >= payload.length) res.end();
+    };
+    pump();
+  });
+  const url = `${server.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const realCreateWriteStream = nodeFs.createWriteStream;
+  let fakeWritten = 0;
+  nodeFs.createWriteStream = function patchedCreateWriteStream(filePath, options) {
+    if (filePath !== partPath) return realCreateWriteStream.call(nodeFs, filePath, options);
+    return new Writable({
+      write(chunk, _enc, cb) {
+        fakeWritten += chunk.length;
+        if (fakeWritten > 64 * 1024) {
+          const err = new Error("ENOSPC: no space left on device, write");
+          err.code = "ENOSPC";
+          err.syscall = "write";
+          err.path = path.join(dir, "private-subdir", "LocalMCP-9.9.9-win-x64.msi.part");
+          cb(err);
+          return;
+        }
+        cb();
+      },
+    });
+  };
+  t.after(() => {
+    nodeFs.createWriteStream = realCreateWriteStream;
+  });
+  const progress = [];
+  const startedAt = Date.now();
+  try {
+    await assert.rejects(
+      () =>
+        downloadUpdatePackage(
+          moduleOptions(dir, {
+            rawUrl: url,
+            candidates: [url],
+            expectedSha256: expectedShaText,
+            expectedTotalBytes: payload.length,
+            concurrency: 1,
+            onProgress: (patch) => progress.push(patch),
+          })
+        ),
+      (err) => {
+        assert.equal(err.code, "DISK_WRITE_FAILED");
+        assert.equal(err.retryable, false);
+        assert.equal(err.actions.includes("switch_source"), false);
+        assert.match(err.message, /ENOSPC/);
+        assert.equal(err.message.includes(dir), false, "error message must not leak absolute local paths");
+        assert.equal(err.message.includes("private-subdir"), false);
+        return true;
+      }
+    );
+  } finally {
+    nodeFs.createWriteStream = realCreateWriteStream;
+  }
+  const elapsed = Date.now() - startedAt;
+  assert.ok(elapsed < 2000, `write error should abort quickly, took ${elapsed}ms`);
+  assert.equal(gets, 1, "write failure must not be retried");
+  assert.ok(serverSent < payload.length, `server should stop well before sending the whole file, sent ${serverSent}`);
+  assert.ok(fakeWritten <= 128 * 1024, `write loop must stop after the error, wrote ${fakeWritten}`);
+  const countAtFailure = progress.length;
+  const lastBytes = progress.length ? Number(progress[progress.length - 1].downloadedBytes) || 0 : 0;
+  await delay(80);
+  assert.equal(progress.length, countAtFailure, "progress must not grow after a mid-stream write failure");
+  assert.ok(lastBytes < payload.length);
+});
+
+test("cross-source resume with a corrupt prefix retries the healthy source from byte zero instead of blacklisting it", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(64 * 1024, 151);
+  const wrongPrefix = makePayload(20000, 999);
+  const expectedSha = sha256(payload);
+  let aGets = 0;
+  const serverA = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    aGets += 1;
+    res.writeHead(200, { "content-length": String(payload.length) });
+    res.write(wrongPrefix, () => {
+      setTimeout(() => {
+        try {
+          req.socket.destroy();
+        } catch {}
+      }, 10);
+    });
+  });
+  const bRanges = [];
+  const serverB = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length), "accept-ranges": "bytes" }).end();
+      return;
+    }
+    const rangeHeader = String(req.headers.range || "");
+    bRanges.push(rangeHeader);
+    const m = /^bytes=(\d+)-(\d+)?$/.exec(rangeHeader);
+    if (m) {
+      const start = Number(m[1]);
+      const end = m[2] ? Number(m[2]) : payload.length - 1;
+      const slice = payload.subarray(start, end + 1);
+      res.writeHead(206, {
+        "content-range": `bytes ${start}-${end}/${payload.length}`,
+        "content-length": String(slice.length),
+      });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(200, { "content-length": String(payload.length) });
+    res.end(payload);
+  });
+  const urlA = `${serverA.origin}/asset.msi`;
+  const urlB = `${serverB.origin}/asset.msi`;
+  const res = await downloadUpdatePackage(
+    moduleOptions(dir, {
+      rawUrl: urlA,
+      candidates: [urlA, urlB],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: payload.length,
+      concurrency: 1,
+      retryBaseDelayMs: 5,
+    })
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.currentSource, urlB);
+  assert.equal(res.sha256, expectedSha);
+  assert.equal(aGets, 1, "lagging source must not be retried");
+  assert.ok(/^bytes=\d+-$/.test(bRanges[0] || ""), `first request to the healthy source resumes across sources, saw ${bRanges[0]}`);
+  assert.equal(bRanges[bRanges.length - 1], "", "healthy source must be retried from byte zero after the mixed-data checksum failure");
+  assert.ok(bRanges.length <= 3, `healthy source must be retried once, saw ${bRanges.join(" | ")}`);
+  assert.deepEqual(await readFile(res.destPath), payload);
+  assert.equal(
+    res.triedSources.some((s) => s.url === urlB),
+    false,
+    "healthy source must not stay blacklisted after discarding mixed-source partial data"
+  );
+  assert.equal(res.triedSources.length, 1);
+  assert.equal(res.triedSources[0].url, urlA);
+});
+
+test("segmented resume state from another source is discarded instead of reused", async (t) => {
+  const dir = await tempDir(t);
+  const total = 128 * 1024;
+  const payload = makePayload(total, 157);
+  const expectedSha = sha256(payload);
+  const segLen = Math.ceil(total / 3);
+  const bRanges = [];
+  const serverB = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(total), "accept-ranges": "bytes" }).end();
+      return;
+    }
+    const rangeHeader = String(req.headers.range || "");
+    bRanges.push(rangeHeader);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+    assert.ok(m, `expected bounded segment range, got ${rangeHeader}`);
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    const slice = payload.subarray(start, end + 1);
+    res.writeHead(206, {
+      "content-range": `bytes ${start}-${end}/${total}`,
+      "content-length": String(slice.length),
+    });
+    res.end(slice);
+  });
+  const urlA = "https://github.com/ssesweb/local-mcp/releases/download/v9.9.9/LocalMCP-9.9.9-win-x64.msi";
+  const urlB = `${serverB.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
+  const partPath = `${destPath}.part`;
+  const segs = [];
+  for (let i = 0; i < 3; i += 1) {
+    const start = i * segLen;
+    const end = Math.min(total, start + segLen) - 1;
+    segs.push({ start, end, received: 1000 });
+    await writeFile(`${partPath}.seg${i}`, Buffer.alloc(1000, 0xaa));
+  }
+  await writeFile(
+    `${destPath}.part.meta.json`,
+    JSON.stringify({
+      version: 2,
+      mode: "segmented",
+      url: urlA,
+      activeUrl: urlA,
+      totalBytes: total,
+      expectedSha256: expectedSha,
+      segmentCount: 3,
+      segments: segs,
+    }),
+    "utf8"
+  );
+  const res = await downloadUpdatePackage(
+    moduleOptions(dir, {
+      rawUrl: urlA,
+      candidates: [urlB],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: total,
+      rangeThresholdBytes: 16 * 1024,
+      concurrency: 3,
+    })
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, "segmented");
+  assert.equal(res.currentSource, urlB);
+  assert.equal(res.sha256, expectedSha);
+  const starts = Array.from(new Set(bRanges.map((h) => parseRangeHeader(h).start))).sort((x, y) => x - y);
+  assert.deepEqual(starts, [0, segLen, segLen * 2], "new source must download all segments from their starts");
+  assert.deepEqual(await readFile(res.destPath), payload);
+});
+
+test("legacy .part.meta.json without new fields still resumes from the partial offset", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(64 * 1024, 163);
+  const expectedSha = sha256(payload);
+  const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
+  const partPath = `${destPath}.part`;
+  await writeFile(partPath, payload.subarray(0, 1000));
+  await writeFile(
+    `${destPath}.part.meta.json`,
+    JSON.stringify({
+      url: "PLACEHOLDER_URL",
+      activeUrl: "PLACEHOLDER_URL",
+      etag: '"legacy-etag"',
+      lastModified: "Wed, 01 Jan 2025 00:00:00 GMT",
+      totalBytes: payload.length,
+      updatedAt: "2025-01-01T00:00:00.000Z",
+    }),
+    "utf8"
+  );
+  const seen = [];
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length), "accept-ranges": "bytes" }).end();
+      return;
+    }
+    seen.push({ range: String(req.headers.range || ""), ifRange: String(req.headers["if-range"] || "") });
+    const m = /^bytes=(\d+)-$/.exec(String(req.headers.range || ""));
+    if (!m) {
+      res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+      return;
+    }
+    const start = Number(m[1]);
+    const slice = payload.subarray(start);
+    res.writeHead(206, {
+      "content-range": `bytes ${start}-${payload.length - 1}/${payload.length}`,
+      "content-length": String(slice.length),
+      etag: '"legacy-etag"',
+    });
+    res.end(slice);
+  });
+  const url = `${server.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const legacyMetaText = (await readFile(`${destPath}.part.meta.json`, "utf8")).replaceAll("PLACEHOLDER_URL", url);
+  await writeFile(`${destPath}.part.meta.json`, legacyMetaText, "utf8");
+  const res = await downloadUpdatePackage(
+    moduleOptions(dir, {
+      rawUrl: url,
+      candidates: [url],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: payload.length,
+      concurrency: 1,
+    })
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.sha256, expectedSha);
+  assert.deepEqual(seen, [{ range: "bytes=1000-", ifRange: '"legacy-etag"' }]);
+  assert.deepEqual(await readFile(res.destPath), payload);
+});
+
+test("changed expected SHA-256 invalidates stale partial data and redownloads from byte zero", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(48 * 1024, 167);
+  const expectedSha = sha256(payload);
+  const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
+  const partPath = `${destPath}.part`;
+  const ranges = [];
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    ranges.push(String(req.headers.range || ""));
+    res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+  });
+  const url = `${server.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  await writeFile(partPath, Buffer.alloc(2000, 0x11));
+  await writeFile(
+    `${destPath}.part.meta.json`,
+    JSON.stringify({
+      version: 2,
+      mode: "single",
+      url,
+      activeUrl: url,
+      totalBytes: payload.length,
+      expectedSha256: "a".repeat(64),
+      etag: '"old"',
+    }),
+    "utf8"
+  );
+  const res = await downloadUpdatePackage(
+    moduleOptions(dir, {
+      rawUrl: url,
+      candidates: [url],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: payload.length,
+      concurrency: 1,
+    })
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.sha256, expectedSha);
+  assert.deepEqual(ranges, [""], "stale metadata must be discarded and fetched without Range");
+  assert.deepEqual(await readFile(res.destPath), payload);
+});
+
+test("RuntimeManager drops a stale expectedSha256 and downloads with the freshly resolved digest", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(32 * 1024, 173);
+  const expectedSha = sha256(payload);
+  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.7-mac-arm64.zip" : "LocalMCP-9.9.7-win-x64.msi";
+  const server = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+  });
+  const url = `${server.origin}/${assetName}`;
+  const manager = new RuntimeManager(REPO_ROOT, {
+    dataDir: dir,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    enableMacPrestage: false,
+    enableWinPrestage: false,
+    enableAppDeltaPrestage: false,
+    buildDownloadCandidatesFn: (u) => [u],
+  });
+  t.after(() => manager.dispose());
+  manager.updateInfo = {
+    ...manager.updateInfo,
+    latestVersion: "9.9.7",
+    hasUpdate: true,
+    updateMode: "full",
+    downloadUrl: url,
+    expectedBytes: payload.length,
+    expectedSha256: "0".repeat(64),
+    sha256Map: { [assetName]: expectedSha },
+  };
+  const res = await manager.downloadAndPrepareUpdate({ force: true, forceFull: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.sha256, expectedSha);
+  assert.equal(manager.updateInfo.downloadError, null);
+});
+
+test("HTTP 416 with offset equal to total is treated as complete and other 416 clears partial data", async (t) => {
+  const payload = makePayload(32 * 1024, 179);
+  const expectedSha = sha256(payload);
+
+  // Case 1: offset == total -> already complete, verify existing bytes.
+  const dir1 = await tempDir(t);
+  const dest1 = path.join(dir1, "LocalMCP-9.9.9-win-x64.msi");
+  await writeFile(`${dest1}.part`, payload);
+  const ranges1 = [];
+  const completeServer = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    ranges1.push(String(req.headers.range || ""));
+    res.writeHead(416, {
+      "content-range": `bytes */${payload.length}`,
+      "content-length": "0",
+    });
+    res.end();
+  });
+  const url1 = `${completeServer.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  await writeFile(
+    `${dest1}.part.meta.json`,
+    JSON.stringify({
+      version: 2,
+      mode: "single",
+      url: url1,
+      activeUrl: url1,
+      totalBytes: payload.length,
+      expectedSha256: expectedSha,
+    }),
+    "utf8"
+  );
+  const res1 = await downloadUpdatePackage(
+    moduleOptions(dir1, {
+      rawUrl: url1,
+      candidates: [url1],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: payload.length,
+      concurrency: 1,
+    })
+  );
+  assert.equal(res1.ok, true);
+  assert.equal(res1.sha256, expectedSha);
+  assert.deepEqual(ranges1, [`bytes=${payload.length}-`]);
+  assert.deepEqual(await readFile(res1.destPath), payload);
+
+  // Case 2: offset != total -> discard partial data and redownload from zero.
+  const dir2 = await tempDir(t);
+  const dest2 = path.join(dir2, "LocalMCP-9.9.9-win-x64.msi");
+  await writeFile(`${dest2}.part`, payload.subarray(0, 1000));
+  const ranges2 = [];
+  let gets2 = 0;
+  const mismatchServer = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    gets2 += 1;
+    ranges2.push(String(req.headers.range || ""));
+    if (gets2 === 1) {
+      res.writeHead(416, {
+        "content-range": `bytes */${payload.length}`,
+        "content-length": "0",
+      });
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+  });
+  const url2 = `${mismatchServer.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  await writeFile(
+    `${dest2}.part.meta.json`,
+    JSON.stringify({
+      version: 2,
+      mode: "single",
+      url: url2,
+      activeUrl: url2,
+      totalBytes: payload.length,
+      expectedSha256: expectedSha,
+    }),
+    "utf8"
+  );
+  const res2 = await downloadUpdatePackage(
+    moduleOptions(dir2, {
+      rawUrl: url2,
+      candidates: [url2],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: payload.length,
+      concurrency: 1,
+      retryBaseDelayMs: 5,
+    })
+  );
+  assert.equal(res2.ok, true);
+  assert.equal(res2.sha256, expectedSha);
+  assert.deepEqual(ranges2, ["bytes=1000-", ""]);
+  assert.deepEqual(await readFile(res2.destPath), payload);
+});
+
+test("segmented source changing its total length clears partial segments and switches source", async (t) => {
+  const dir = await tempDir(t);
+  const total = 128 * 1024;
+  const payload = makePayload(total, 181);
+  const expectedSha = sha256(payload);
+  let aGets = 0;
+  const serverA = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(total), "accept-ranges": "bytes" }).end();
+      return;
+    }
+    aGets += 1;
+    res.writeHead(416, {
+      "content-range": `bytes */${total + 4096}`,
+      "content-length": "0",
+    });
+    res.end();
+  });
+  const bRanges = [];
+  const serverB = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(total), "accept-ranges": "bytes" }).end();
+      return;
+    }
+    const rangeHeader = String(req.headers.range || "");
+    bRanges.push(rangeHeader);
+    const m = /^bytes=(\d+)-(\d+)$/.exec(rangeHeader);
+    assert.ok(m, `expected bounded segment range, got ${rangeHeader}`);
+    const start = Number(m[1]);
+    const end = Number(m[2]);
+    const slice = payload.subarray(start, end + 1);
+    res.writeHead(206, {
+      "content-range": `bytes ${start}-${end}/${total}`,
+      "content-length": String(slice.length),
+    });
+    res.end(slice);
+  });
+  const urlA = `${serverA.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const urlB = `${serverB.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  const res = await downloadUpdatePackage(
+    moduleOptions(dir, {
+      rawUrl: urlA,
+      candidates: [urlA, urlB],
+      expectedSha256: expectedSha,
+      expectedTotalBytes: total,
+      rangeThresholdBytes: 16 * 1024,
+      concurrency: 2,
+    })
+  );
+  assert.equal(res.ok, true);
+  assert.equal(res.mode, "segmented");
+  assert.equal(res.currentSource, urlB);
+  assert.equal(res.sha256, expectedSha);
+  assert.ok(aGets >= 1 && aGets <= 2, `stale source must not be retried, saw ${aGets} GETs`);
+  const bStarts = Array.from(new Set(bRanges.map((h) => parseRangeHeader(h).start))).sort((x, y) => x - y);
+  assert.deepEqual(bStarts, [0, total / 2]);
+  assert.equal(res.triedSources.length, 1);
+  assert.equal(res.triedSources[0].url, urlA);
+  assert.equal(res.triedSources[0].code, "SOURCE_CHANGED");
+  assert.deepEqual(await readFile(res.destPath), payload);
+  assert.deepEqual(await listDir(dir), ["LocalMCP-9.9.9-win-x64.msi"]);
+});
+
+test("redirect to an untrusted host is rejected without writing any partial file", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(4096, 191);
+  const sourceUrl = "https://github.com/ssesweb/local-mcp/releases/download/v9.9.9/LocalMCP-9.9.9-win-x64.msi";
+  let calls = 0;
+  const fetchImpl = async () => {
+    calls += 1;
+    return {
+      status: 200,
+      ok: true,
+      url: "https://evil.example/LocalMCP-9.9.9-win-x64.msi",
+      headers: new Headers({ "content-length": String(payload.length) }),
+      body: new ReadableStream({
+        start(controller) {
+          controller.enqueue(payload);
+          controller.close();
+        },
+      }),
+    };
+  };
+  await assert.rejects(
+    () =>
+      downloadUpdatePackage(
+        moduleOptions(dir, {
+          rawUrl: sourceUrl,
+          candidates: [sourceUrl],
+          expectedSha256: sha256(payload),
+          expectedTotalBytes: payload.length,
+          concurrency: 1,
+          fetchImpl,
+          isTrustedUrl: (u) => u === sourceUrl,
+        })
+      ),
+    (err) => {
+      assert.equal(err.code, "UNTRUSTED_REDIRECT");
+      assert.equal(err.httpStatus, 0);
+      assert.equal(err.actions.includes("switch_source"), false);
+      assert.ok(err.actions.includes("open_browser"));
+      assert.match(err.message, /未受信任/);
+      assert.equal(err.sources.length, 1);
+      assert.equal(err.sources[0].code, "UNTRUSTED_REDIRECT");
+      return true;
+    }
+  );
+  assert.equal(calls, 1);
+  assert.deepEqual(await listDir(dir), [], "untrusted redirect must not leave partial or final files");
+});
+
+test("RuntimeManager retry rotation moves past the recorded failed source before ranking wins", async (t) => {
+  const dir = await tempDir(t);
+  const payload = makePayload(32 * 1024, 197);
+  const expectedSha = sha256(payload);
+  const assetName = process.platform === "darwin" ? "LocalMCP-9.9.4-mac-arm64.zip" : "LocalMCP-9.9.4-win-x64.msi";
+  let aGets = 0;
+  let bGets = 0;
+  const serverA = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "content-length": String(payload.length) }).end();
+      return;
+    }
+    aGets += 1;
+    res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+  });
+  const serverB = await listen(t, (req, res) => {
+    if (req.method === "HEAD") {
+      setTimeout(() => res.writeHead(200, { "content-length": String(payload.length) }).end(), 30);
+      return;
+    }
+    bGets += 1;
+    res.writeHead(200, { "content-length": String(payload.length) }).end(payload);
+  });
+  const urlA = `${serverA.origin}/${assetName}`;
+  const urlB = `${serverB.origin}/${assetName}`;
+  const manager = new RuntimeManager(REPO_ROOT, {
+    dataDir: dir,
+    mode: "installed",
+    allowLoopbackPatchForTests: true,
+    enableMacPrestage: false,
+    enableWinPrestage: false,
+    enableAppDeltaPrestage: false,
+    buildDownloadCandidatesFn: (u) => (u === urlA ? [urlA, urlB] : [u]),
+    downloadRaceTimeoutMs: 1000,
+    downloadRaceGraceMs: 100,
+    downloadRetryBaseDelayMs: 5,
+    downloadRetryMaxDelayMs: 10,
+  });
+  t.after(() => manager.dispose());
+  manager.updateInfo = {
+    ...manager.updateInfo,
+    latestVersion: "9.9.4",
+    hasUpdate: true,
+    updateMode: "full",
+    downloadUrl: urlA,
+    expectedBytes: payload.length,
+    sha256Map: { [assetName]: expectedSha },
+    downloadSource: urlB,
+    downloadError: {
+      code: "HTTP_503",
+      message: "下载失败 (HTTP 503)",
+      url: urlB,
+      source: urlB,
+      httpStatus: 503,
+      attempt: 1,
+      action: "open_browser",
+      actions: ["open_browser"],
+      sources: [],
+    },
+  };
+  const res = await manager.retryUpdateDownload({ forceFull: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.sha256, expectedSha);
+  assert.equal(aGets, 1, "healthy non-failed source should be requested first after rotation");
+  assert.equal(bGets, 0, "previously failed source must not be touched when the healthy source succeeds");
+  assert.equal(manager.updateInfo.downloadError, null);
+});
+
+test("downloadError.url is cleared when untrusted so the UI falls back to the release page", () => {
+  const isTrusted = (u) => u.startsWith("https://github.com/ssesweb/local-mcp/");
+  const trustedUrl = "https://github.com/ssesweb/local-mcp/releases/download/v9.9.9/LocalMCP-9.9.9-win-x64.msi";
+  const kept = sanitizeDownloadErrorUrl({ code: "HTTP_500", url: trustedUrl }, isTrusted);
+  assert.equal(kept.url, trustedUrl);
+  const cleared = sanitizeDownloadErrorUrl({ code: "HTTP_500", url: "https://evil.example/a.msi" }, isTrusted);
+  assert.equal(cleared.url, "");
+  assert.equal(cleared.code, "HTTP_500");
+  const alreadyEmpty = { code: "HTTP_500", url: "" };
+  assert.equal(sanitizeDownloadErrorUrl(alreadyEmpty, isTrusted), alreadyEmpty);
+});
+
+test("App.jsx scopes download error actions to downloadError and renders check failures as a plain row", async () => {
+  const appSrc = await readFile(path.join(REPO_ROOT, "desktop", "renderer-src", "App.jsx"), "utf8");
+  assert.match(appSrc, /const updateErrorInfo = state\.updateInfo\?\.downloadError \|\| null;/);
+  const downloadIdx = appSrc.indexOf("data-update-download-error");
+  const checkIdx = appSrc.indexOf("data-update-check-error");
+  assert.ok(downloadIdx > 0, "download error panel marker missing");
+  assert.ok(checkIdx > downloadIdx, "check failure row must be separate and follow the download error panel");
+  const downloadStart = appSrc.lastIndexOf("!state.updateInfo?.downloading", downloadIdx);
+  const checkStart = appSrc.lastIndexOf("!state.updateInfo?.downloading", checkIdx);
+  const afterPanels = appSrc.indexOf('state.updateInfo?.state === "ready_to_restart"', checkIdx);
+  assert.ok(downloadStart > 0 && checkStart > downloadStart && afterPanels > checkIdx);
+  const downloadSection = appSrc.slice(downloadStart, checkStart);
+  const checkSection = appSrc.slice(checkStart, afterPanels);
+  assert.match(downloadSection, /updateErrorInfo &&/, "download panel must be gated on the real downloadError");
+  assert.doesNotMatch(downloadSection, /updateErrorInfo\s*\|\|\s*state\.updateInfo\?\.error/, "plain update errors must not open the download panel");
+  assert.doesNotMatch(downloadSection, /checkFailedTitle/);
+  for (const key of ["downloadFailedTitle", "switchSourceRetryBtn", "browserDownloadBtn", "copyChecksumBtn"]) {
+    assert.ok(downloadSection.includes(`dCopy.about.${key}`), `download panel must render ${key}`);
+  }
+  assert.match(
+    downloadSection,
+    /updateErrorInfo\?\.url\s*\|\|[\s\S]*?state\.updateInfo\?\.downloadUrl[\s\S]*?state\.updateInfo\?\.releaseUrl[\s\S]*?state\.updateInfo\?\.releasePage/,
+    "browser download must fall back from downloadError.url to the release page"
+  );
+  assert.match(checkSection, /!updateErrorInfo &&/);
+  assert.ok(checkSection.includes("dCopy.about.checkFailedTitle"));
+  assert.ok(checkSection.includes("state.updateInfo.error"));
+  for (const key of ["downloadFailedTitle", "switchSourceRetryBtn", "browserDownloadBtn", "copyChecksumBtn"]) {
+    assert.equal(checkSection.includes(`dCopy.about.${key}`), false, `check failure row must not render ${key}`);
+  }
+  assert.match(appSrc, /raw > 0 && raw < 1\) return `\$\{Math\.max\(1, Math\.round\(raw \* 1000\)\)\}ms`/, "sub-second ETA should show milliseconds");
 });
