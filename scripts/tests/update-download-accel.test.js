@@ -1372,9 +1372,17 @@ test("injected mid-stream write error (ENOSPC) cancels the response body and sto
   const expectedSha = sha256(payload);
   const destPath = path.join(dir, "LocalMCP-9.9.9-win-x64.msi");
   const partPath = `${destPath}.part`;
-  const expectedShaText = expectedSha;
+  // The server withholds the remainder of the file once it has handed the client enough bytes to
+  // fail its write (> 64 KiB): it never calls res.end(). How many bytes res.write() accepted is not
+  // a cancellation signal, because that depends on kernel socket buffers: on Linux/macOS loopback
+  // the buffers absorb the whole 512 KiB payload in the first synchronous pump before the client's
+  // ENOSPC abort can travel back (Windows' smaller send buffer is why the old byte-count assertion
+  // only passed there). Holding the response open makes client cancellation observable on every OS.
+  const SERVED_PREFIX_BYTES = 256 * 1024;
   let gets = 0;
   let serverSent = 0;
+  let serverSawClientAbort = false;
+  const abortWaiters = [];
   const server = await listen(t, (req, res) => {
     if (req.method === "HEAD") {
       res.writeHead(200, { "content-length": String(payload.length) }).end();
@@ -1382,9 +1390,15 @@ test("injected mid-stream write error (ENOSPC) cancels the response body and sto
     }
     gets += 1;
     res.writeHead(200, { "content-length": String(payload.length) });
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        serverSawClientAbort = true;
+        for (const wake of abortWaiters.splice(0)) wake();
+      }
+    });
     let offset = 0;
     const pump = () => {
-      while (offset < payload.length && !res.destroyed) {
+      while (offset < SERVED_PREFIX_BYTES && !res.destroyed) {
         const chunk = payload.subarray(offset, offset + 32 * 1024);
         offset += chunk.length;
         serverSent += chunk.length;
@@ -1393,11 +1407,44 @@ test("injected mid-stream write error (ENOSPC) cancels the response body and sto
           return;
         }
       }
-      if (offset >= payload.length) res.end();
     };
     pump();
   });
   const url = `${server.origin}/LocalMCP-9.9.9-win-x64.msi`;
+  // Observe what the client actually pulls from the response body and whether it explicitly cancels
+  // the body stream; this does not depend on how much the server buffered in the kernel.
+  const realFetch = globalThis.fetch;
+  let bodyPulledBytes = 0;
+  let bodyCancelCalls = 0;
+  const countingFetch = async (input, init = {}) => {
+    const res = await realFetch(input, init);
+    if (String(init?.method || "GET").toUpperCase() === "HEAD" || !res.body) return res;
+    const reader = res.body.getReader();
+    const counted = new ReadableStream({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read();
+          if (done) controller.close();
+          else {
+            bodyPulledBytes += value.byteLength;
+            controller.enqueue(value);
+          }
+        } catch (err) {
+          controller.error(err);
+        }
+      },
+      cancel(reason) {
+        bodyCancelCalls += 1;
+        return reader.cancel(reason).catch(() => {});
+      },
+    });
+    const cancelCountedStream = counted.cancel.bind(counted);
+    counted.cancel = (reason) => {
+      bodyCancelCalls += 1;
+      return cancelCountedStream(reason);
+    };
+    return new Response(counted, { status: res.status, statusText: res.statusText, headers: res.headers });
+  };
   const realCreateWriteStream = nodeFs.createWriteStream;
   let fakeWritten = 0;
   nodeFs.createWriteStream = function patchedCreateWriteStream(filePath, options) {
@@ -1429,9 +1476,10 @@ test("injected mid-stream write error (ENOSPC) cancels the response body and sto
           moduleOptions(dir, {
             rawUrl: url,
             candidates: [url],
-            expectedSha256: expectedShaText,
+            expectedSha256: expectedSha,
             expectedTotalBytes: payload.length,
             concurrency: 1,
+            fetchImpl: countingFetch,
             onProgress: (patch) => progress.push(patch),
           })
         ),
@@ -1451,12 +1499,30 @@ test("injected mid-stream write error (ENOSPC) cancels the response body and sto
   const elapsed = Date.now() - startedAt;
   assert.ok(elapsed < 2000, `write error should abort quickly, took ${elapsed}ms`);
   assert.equal(gets, 1, "write failure must not be retried");
-  assert.ok(serverSent < payload.length, `server should stop well before sending the whole file, sent ${serverSent}`);
+  assert.ok(serverSent < payload.length, `server never sent the whole file, sent ${serverSent}`);
+  assert.ok(bodyCancelCalls >= 1, "ENOSPC must cancel the response body stream");
+  assert.ok(bodyPulledBytes <= 128 * 1024, `client must stop pulling the response body after the error, pulled ${bodyPulledBytes}`);
   assert.ok(fakeWritten <= 128 * 1024, `write loop must stop after the error, wrote ${fakeWritten}`);
+  // Cancellation must reach the network layer: the response held open by the server has to close.
+  await new Promise((resolve) => {
+    if (serverSawClientAbort) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, 1500);
+    timer.unref?.();
+    abortWaiters.push(() => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+  assert.equal(serverSawClientAbort, true, "server must observe the response being aborted by the client");
   const countAtFailure = progress.length;
+  const pulledAtFailure = bodyPulledBytes;
   const lastBytes = progress.length ? Number(progress[progress.length - 1].downloadedBytes) || 0 : 0;
   await delay(80);
   assert.equal(progress.length, countAtFailure, "progress must not grow after a mid-stream write failure");
+  assert.equal(bodyPulledBytes, pulledAtFailure, "response body must not be read further after a mid-stream write failure");
   assert.ok(lastBytes < payload.length);
 });
 
